@@ -115,3 +115,53 @@ class TestFindFfmpeg:
         from app import find_ffmpeg
         result = find_ffmpeg()
         assert result is None or isinstance(result, str)
+
+
+# ---------------------------------------------------------------------------
+# browser_view — mapping de coordonnées de la visionneuse intégrée
+# ---------------------------------------------------------------------------
+class TestBrowserViewerMapping:
+    """Vérification du calcul des coordonnées canevas -> page (navigation intégrée)."""
+
+    def _make_viewer(self):
+        # Fake widget minimal (pas d'écran, pas de Tk) pour tester la pure logique.
+        import browser_view
+
+        class FakeCanvas:
+            def __init__(self):
+                self._w = 640
+                self._h = 400
+
+            def winfo_width(self):
+                return self._w
+
+            def winfo_height(self):
+                return self._h
+
+        fk = FakeCanvas()
+        viewer = object.__new__(browser_view.BrowserViewer)
+        viewer.canvas = fk
+        viewer._page_w = browser_view.VIEWPORT_W
+        viewer._page_h = browser_view.VIEWPORT_H
+        return viewer
+
+    def test_mapping_coin_haut_gauche(self):
+        viewer = self._make_viewer()
+        px, py = viewer._canvas_to_page(0, 0)
+        assert px == 0 and py == 0
+
+    def test_mapping_coin_bas_droit(self):
+        viewer = self._make_viewer()
+        px, py = viewer._canvas_to_page(640, 400)
+        assert px == 1280 and py == 800
+
+    def test_mapping_milieu(self):
+        viewer = self._make_viewer()
+        px, py = viewer._canvas_to_page(320, 200)
+        assert px == 640 and py == 400
+
+    def test_mapping_ne_jamais_négatif(self):
+        viewer = self._make_viewer()
+        px, py = viewer._canvas_to_page(-50, -20)
+        assert px == 0 and py == 0
+

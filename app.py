@@ -5,69 +5,19 @@ import queue
 import os
 import subprocess
 import shutil
-import socket
-import json
 import time
-from urllib.request import urlopen
 from urllib.parse import urlparse
-import ssl
+
+import lm_link_utils
+from lm_link_utils import find_ffmpeg, is_streaming_site, is_transient_error
+
+import browser_view
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DOWNLOADS_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
 
-
-# ---------- DNS DoH (contourne bloqueur FAI) ----------
-def _doh_resolve(hostname):
-    try:
-        url = "https://cloudflare-dns.com/dns-query?name=" + hostname + "&type=A&type=AAAA"
-        data = json.loads(urlopen(url, timeout=15).read().decode())
-        return [a["data"] for a in data.get("Answer", []) if a.get("data")]
-    except Exception:
-        try:
-            url = "https://dns.google/resolve?name=" + hostname + "&type=A"
-            data = json.loads(urlopen(url, timeout=15).read().decode())
-            return [a["data"] for a in data.get("Answer", []) if a.get("type") == 1 and a.get("data")]
-        except Exception:
-            return []
-
-
-_orig_gai = socket.getaddrinfo
-
-
-def _patched_gai(host, port, family=0, type=0, proto=0, flags=0):
-    try:
-        return _orig_gai(host, port, family, type, proto, flags)
-    except socket.gaierror:
-        ips = _doh_resolve(host)
-        if not ips:
-            raise
-        out = []
-        for ip in ips:
-            try:
-                out.extend(_orig_gai(ip, port, family, type, proto, flags))
-            except Exception:
-                continue
-        if out:
-            return out
-        raise
-
-
-socket.getaddrinfo = _patched_gai
-
-
-# ---------- helpers ----------
-def find_ffmpeg():
-    f = shutil.which("ffmpeg")
-    if f:
-        return f
-    try:
-        import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
-        return None
-
-
-def is_streaming_site(url):
-    return any(d in url for d in ["french-stream", "vidzy", "uqload", "voe", "netu", "streaming"])
+# Applique la résolution DNS par DoH au démarrage (contournement de bloqueur FAI).
+lm_link_utils.enable_doh(verbose=False)
 
 
 # ---------- Gestionnaire de téléchargement ----------
@@ -87,6 +37,7 @@ class DownloadItem:
         self.thread = None
         self.stream_paused = False
         self.hls = None
+        self.referer = ""
 
 
 class DownloaderApp:
@@ -104,13 +55,23 @@ class DownloaderApp:
         self.browser_mgr = dl_engine.BrowserManager()
 
         self._build_ui()
+
+        # Démarre le serveur local utilisé par l'extension navigateur (LmLink).
+        # Placé après _build_ui() car self.log() dépend de log_box, créé dans l'UI.
+        try:
+            import local_server
+            if local_server.start_server():
+                self.log("Serveur local d'extension démarré (port {0}).".format(local_server.PORT))
+        except Exception as e:
+            self.log("Extension : serveur local non démarré ({0})".format(e))
+
         self.root.after(100, self._poll)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ---------- UI ----------
     def _build_ui(self):
         # Output folder reference (shared)
-        self.dir_var = tk.StringVar(value=APP_DIR)
+        self.dir_var = tk.StringVar(value=DOWNLOADS_DIR)
 
         # Notebook with tabs
         self.notebook = ttk.Notebook(self.root)
@@ -119,6 +80,30 @@ class DownloaderApp:
         self._build_download_tab()
         self._build_convert_tab()
         self._build_key_tab()
+        self._build_nav_tab()
+
+    def _build_nav_tab(self):
+        """Quatrième onglet : navigateur de test intégré dans l'application."""
+        self.nav_tab = ttk.Frame(self.notebook, padding=4)
+        self.notebook.add(self.nav_tab, text="  Navigation  ")
+
+        self.embedded_browser = tk.BooleanVar(value=True)
+        toggle = ttk.Checkbutton(
+            self.nav_tab,
+            text="Afficher le navigateur de test dans l'application (au lieu d'une fenêtre externe)",
+            variable=self.embedded_browser)
+        toggle.pack(fill="x", pady=(0, 4))
+
+        self.viewer = browser_view.BrowserViewer(self.nav_tab, self.browser_mgr, self.queue)
+        self.viewer.frame.pack(fill="both", expand=True)
+
+        # Détection de flux -> téléchargement (thread sûr via la file).
+        def on_stream(m3u8, title):
+            if m3u8:
+                self.queue.put(("viewer_stream", (m3u8, title or "")))
+
+        self.viewer.set_stream_callback(on_stream)
+        self.viewer.start()
 
     def _build_download_tab(self):
         self.dl_tab = ttk.Frame(self.notebook, padding=5)
@@ -235,7 +220,7 @@ class DownloaderApp:
 
         # Note about output
         ttk.Label(self.cv_tab,
-                  text="Le fichier MP3 sera enregistré dans : " + APP_DIR,
+                  text="Le fichier MP3 sera enregistré dans : " + DOWNLOADS_DIR,
                   foreground="#888").grid(row=8, column=0, columnspan=3, sticky="w")
 
         self.cv_tab.columnconfigure(1, weight=1)
@@ -246,12 +231,7 @@ class DownloaderApp:
         path = filedialog.askopenfilename(
             title="Choisir un fichier vidéo",
             filetypes=[("Fichiers vidéo", "*.mp4;*.mkv;*.avi;*.mov;*.webm;*.flv;*.m4v"), ("Tous les fichiers", "*.*")],
-            initialdir=APP_DIR,
-        )
-        if path:
-            self.file_var.set(path)
-
-    def start_convert(self):
+            initialdir=DOWNLOADS_DIR,
         src = self.file_var.get()
         if src == "Aucun fichier sélectionné" or not os.path.isfile(src):
             messagebox.showwarning("Fichier manquant", "Veuillez choisir un fichier vidéo à convertir.")
@@ -265,7 +245,7 @@ class DownloaderApp:
             self.cv_status_var.set("Erreur : ffmpeg introuvable")
             return
 
-        out = os.path.join(APP_DIR, os.path.splitext(os.path.basename(src))[0] + ".mp3")
+        out = os.path.join(DOWNLOADS_DIR, os.path.splitext(os.path.basename(src))[0] + ".mp3")
         bitrate = self.bitrate_var.get()
 
         basename = os.path.basename(src)
@@ -396,7 +376,7 @@ class DownloaderApp:
             filetypes=[("Fichiers audio", "*.mp3;*.wav;*.flac;*.ogg;*.m4a;*.aac"),
                        ("Fichiers vidéo", "*.mp4;*.mkv;*.avi;*.mov;*.webm"),
                        ("Tous les fichiers", "*.*")],
-            initialdir=APP_DIR,
+            initialdir=DOWNLOADS_DIR,
         )
         if path:
             self.key_file_var.set(path)
@@ -558,6 +538,26 @@ class DownloaderApp:
 
         threading.Thread(target=self._run, args=(item,), daemon=True).start()
 
+    def add_from_extension(self, url, kind, referer=""):
+        """Ajoute un téléchargement demandé par l'extension dans la liste et le lance.
+
+        Le flux (m3u8) est déjà détecté par l'extension dans le navigateur de
+        l'utilisateur : on télécharge donc directement via yt-dlp, sans jamais
+        ouvrir le navigateur Chromium embarqué de l'application.
+        """
+        url = (url or "").strip()
+        if not url:
+            return
+        item = DownloadItem(url, self)
+        item.referer = referer or ""
+        self.items.append(item)
+        item.title = os.path.basename(urlparse(url).path) or url[:50]
+        self._record(item)
+        item.status = "Démarrage..."
+        self._refresh_row(item)
+        self.log(f"Extension : {url[:70]}")
+        threading.Thread(target=self._run_ytdlp, args=(item,), daemon=True).start()
+
     def _record(self, item):
         self.tree.insert("", "end", iid=id(item), values=(
             item.title[:40], item.status, "", "", "", ""), tags=(str(id(item)),))
@@ -585,12 +585,13 @@ class DownloaderApp:
                 self.queue.put(("log", item, "Téléchargement terminé."))
 
         opts = {
-            "outtmpl": os.path.join(APP_DIR, "%(title)s.%(ext)s"),
+            "outtmpl": os.path.join(DOWNLOADS_DIR, "%(title)s.%(ext)s"),
             "merge_output_format": "mp4",
             "noplaylist": True,
             "impersonate": ImpersonateTarget.from_str("chrome"),
             "http_headers": {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "Referer": item.referer or "https://www.google.com/",
             },
             "progress_hooks": [hook],
             "socket_timeout": 30,
@@ -608,8 +609,21 @@ class DownloaderApp:
                     break
 
         self._set_status(item, "Résolution...")
+        max_transient_tries = 4
         with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(item.url, download=False)
+            transient_left = max_transient_tries
+            while True:
+                try:
+                    info = ydl.extract_info(item.url, download=False)
+                    break
+                except yt_dlp.utils.DownloadError as e:
+                    msg = str(e).lower()
+                    if is_transient_error(msg) and transient_left > 0:
+                        transient_left -= 1
+                        self.queue.put(("log", item, "Erreur transitoire — nouvelle tentative..."))
+                        time.sleep(2)
+                        continue
+                    raise
             title = info.get("title") or item.title
             self.queue.put(("title", item, title))
             self._set_status(item, "Téléchargement")
@@ -678,6 +692,20 @@ class DownloaderApp:
 
         self._set_status(item, "Ouverture navigateur...")
 
+        # Mode intégré : la navigation s'affiche dans l'onglet « Navigation » de
+        # l'application (aucune fenêtre externe n'est ouverte).
+        if getattr(self, "embedded_browser", None) and self.embedded_browser.get():
+            self._viewer_item = item
+            self._set_status(item, "Ouverture (intégrée)")
+            self.queue.put(("log", item, "Ouverture du site dans l'onglet Navigation de l'application..."))
+            try:
+                self.notebook.select(self.nav_tab)
+            except Exception:
+                pass
+            self.viewer.set_autoplay(True)
+            self.viewer.navigate(item.url)
+            return
+
         def got_stream(u, title, referer):
             self.queue.put(("stream", item, (u, title, referer)))
 
@@ -710,33 +738,96 @@ class DownloaderApp:
 
                     page.on("response", on_resp)
                     try:
-                        page.goto(item.url, wait_until="domcontentloaded", timeout=60000)
+                        page.goto(item.url, wait_until="load", timeout=60000)
                     except Exception:
                         pass
-                    self._set_status(item, "Cliquez sur PLAY si besoin...")
-                    self.queue.put(("log", item, "Film ouvert dans un nouvel onglet — cliquez sur PLAY s'il ne se lance pas seul."))
-                    # tenter de lancer automatiquement la lecture de la vidéo
-                    try:
-                        page.evaluate("""() => {
-                          const v = [...document.querySelectorAll('video')].pop();
-                          if (v) { v.muted = true; const pr = v.play(); if(pr && pr.catch) pr.catch(()=>{}); }
-                          const btns = [...document.querySelectorAll('button')];
-                          for (const b of btns) {
-                            const t = (b.innerText||'').toLowerCase();
-                            if (t.includes('play') || t === '▶' || t.includes('lecture') || (b.ariaLabel && b.ariaLabel.toLowerCase().includes('play'))) {
-                              try { b.click(); } catch(e){}
-                            }
-                          }
-                        }""")
-                    except Exception:
-                        pass
-                    # surveiller en continu jusqu'à détection du flux (navigateur reste ouvert)
+
+                    # Lancement automatique de la lecture sans action de l'utilisateur.
+                    self._set_status(item, "Démarrage automatique de la lecture...")
+                    self.queue.put(("log", item, "Tentative de démarrage automatique de la lecture (aucun clic requis)..."))
+
+                    # Boucle d'autoplay : le player peut mettre quelques secondes à se charger.
+                    auto_started = False
+                    for attempt in range(12):
+                        if self._autostart_playback(page):
+                            auto_started = True
+                        # Si un flux est déjà détecté, inutile de continuer.
+                        try:
+                            m3u8_now, _, _ = dl_engine.scan_page(page)
+                            if m3u8_now and m3u8_now not in sent:
+                                sent.add(m3u8_now)
+                                _, _, t_now = dl_engine.scan_page(page)
+                                got_stream(m3u8_now, t_now or item.title, item.url)
+                                auto_started = True
+                                break
+                        except Exception:
+                            pass
+                        # Le listener réseau peut déjà avoir intercepté le flux.
+                        if any(u in sent for u in sent):
+                            break
+                        time.sleep(1.5)
+
+                    if not auto_started:
+                        self._set_status(item, "Lecture lancée si disponible")
+                    else:
+                        self._set_status(item, "Lecture démarrée")
+                    self.queue.put(("log", item, "Lecture lancée automatiquement — attente du flux vidéo..."))
+                    # Surveiller en continu jusqu'à détection du flux (navigateur reste ouvert)
                     self._wait_for_stream(item, page, got_stream, sent)
             except Exception as e:
                 self._set_status(item, "En attente de flux")
                 self.queue.put(("log", item, f"Streaming: {e}"))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _autostart_playback(self, page):
+        """Force la lecture de la vidéo (sans intervention utilisateur).
+
+        - Mute + autoplay + playsinline sur toutes les vidéos (page + iframes
+          de même origine) ;
+        - clique sur les boutons lecteur pertinents ;
+        - retourne True si au moins une vidéo est en cours de lecture.
+        """
+        try:
+            res = page.evaluate("""() => {
+              const tryPlay = (doc) => {
+                let started = false;
+                const vids = doc.querySelectorAll ? doc.querySelectorAll('video') : [];
+                for (const v of vids) {
+                  try {
+                    v.muted = true;
+                    v.controls = true;
+                    v.autoplay = true;
+                    v.setAttribute('playsinline', '');
+                    v.setAttribute('webkit-playsinline', '');
+                    const pr = v.play();
+                    if (pr && pr.catch) pr.catch(()=>{});
+                    if (!v.paused && !v.ended) started = true;
+                  } catch (e) {}
+                }
+                // boutons play / lecture
+                const btns = doc.querySelectorAll ? doc.querySelectorAll('button') : [];
+                for (const b of btns) {
+                  const t = ((b.innerText||'') + ' ' + (b.ariaLabel||'')).toLowerCase();
+                  if (t.includes('play') || t.trim() === '▶' || t.includes('lecture')) {
+                    try { b.click(); } catch(e){}
+                  }
+                }
+                return started;
+              };
+              let ok = tryPlay(document);
+              // traverser les iframes de même origine
+              const frames = document.querySelectorAll('iframe');
+              for (const f of frames) {
+                try {
+                  if (f.contentDocument) ok = tryPlay(f.contentDocument) || ok;
+                } catch (e) {}
+              }
+              return ok;
+            }""")
+            return bool(res)
+        except Exception:
+            return False
 
     def _wait_for_stream(self, item, page, got_stream, sent, timeout=60 * 60 * 24):
         import dl_engine
@@ -756,7 +847,7 @@ class DownloaderApp:
         import dl_engine
         self._set_status(item, "Flux détecté")
         self.queue.put(("log", item, f"Titre détecté : {title}"))
-        hls = dl_engine.HlsDownload(stream, title, referer, APP_DIR, ffmpeg)
+        hls = dl_engine.HlsDownload(stream, title, referer, DOWNLOADS_DIR, ffmpeg)
         item.hls = hls
         hls.start()
         # surveiller la progression dans un thread séparé
@@ -837,6 +928,11 @@ class DownloaderApp:
             self.browser_mgr.shutdown()
         except Exception:
             pass
+        try:
+            import local_server
+            local_server.stop_server()
+        except Exception:
+            pass
         self.root.destroy()
 
     def _dl_stream(self, item, val):
@@ -867,13 +963,33 @@ class DownloaderApp:
 
     # ---------- UI update ----------
     def _poll(self):
+        # Traite les demandes envoyées par l'extension navigateur (safe sur le
+        # thread principal de Tkinter car la file est vidée depuis after()).
+        try:
+            import local_server
+            for entry in local_server.drain_pending():
+                self.add_from_extension(entry["url"], entry["kind"], entry["referer"])
+        except Exception:
+            pass
+
         try:
             while True:
                 msg = self.queue.get_nowait()
                 kind = msg[0]
+
+                if kind == "viewer_shot":
+                    self._render_viewer_shot(msg[1])
+                    continue
+                if kind == "viewer_log":
+                    self.log("[Navigation] " + str(msg[1]))
+                    continue
+                if kind == "viewer_stream":
+                    stream, title = msg[1]
+                    self._handle_viewer_stream(stream, title)
+                    continue
+
                 item = msg[1]
                 val = msg[2]
-
                 if kind == "status":
                     item.status = val
                 elif kind == "title":
@@ -913,6 +1029,20 @@ class DownloaderApp:
         # live progress
         self._refresh_progressbar()
         self.root.after(200, self._poll)
+
+    def _render_viewer_shot(self, img_bytes):
+        try:
+            self.viewer._render_screenshot(img_bytes)
+        except Exception:
+            pass
+
+    def _handle_viewer_stream(self, stream, title):
+        if hasattr(self, "_viewer_item") and self._viewer_item is not None:
+            item = self._viewer_item
+            item.title = title or item.title
+            self.queue.put(("log", item, f"Flux détecté (Navigation) : {item.title}"))
+            self._start_hls(item, stream, item.title, item.url, find_ffmpeg())
+            self._viewer_item = None
 
     def _refresh_row(self, item):
         if not self.tree.exists(id(item)):
@@ -973,7 +1103,7 @@ class DownloaderApp:
                 self.items.remove(i)
 
     def open_folder(self):
-        os.startfile(APP_DIR)
+        os.startfile(DOWNLOADS_DIR)
 
     # ---------- fmt ----------
     def _fmt_size(self, b):

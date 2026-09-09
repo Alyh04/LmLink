@@ -1,21 +1,11 @@
 import asyncio
 import sys
 import os
-import shutil
 from urllib.parse import urlparse
 
+from lm_link_utils import find_ffmpeg
+
 OUT_DIR = os.path.dirname(os.path.abspath(__file__))
-
-
-def find_ffmpeg():
-    found = shutil.which("ffmpeg")
-    if found:
-        return found
-    try:
-        import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
-        return None
 
 
 async def main():

@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "LmLink — Téléchargeur direct",
+  "version": "1.0.0",
+  "description": "Détecte le flux vidéo de la page et le télécharge à la meilleure qualité via l'application LmLink, d'un simple clic.",
+  "permissions": [
+    "activeTab",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "action": {
+    "default_title": "LmLink — Télécharger la vidéo",
+    "default_popup": "popup.html"
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}

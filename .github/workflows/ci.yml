@@ -51,7 +51,7 @@ jobs:
       # 5) Vérification de la compilation (détection d'erreurs de syntaxe)
       - name: Vérification de compilation (py_compile)
         run: |
-          python -m py_compile app.py dl_engine.py downloader.py stream_dl.py
+          python -m py_compile app.py dl_engine.py downloader.py stream_dl.py local_server.py lm_link_utils.py
           python -c "import ast,glob; [ast.parse(open(f).read()) for f in glob.glob('*.py')]"
 
       # 6) Lint automatique (respect des bonnes pratiques PEP8)
@@ -59,12 +59,21 @@ jobs:
       #    documentées dans le fichier .flake8 à la racine du projet.
       - name: Lint avec flake8
         run: |
-          flake8 app.py dl_engine.py downloader.py stream_dl.py \
+          flake8 app.py dl_engine.py downloader.py stream_dl.py local_server.py lm_link_utils.py \
             --count \
             --show-source \
             --statistics
 
-      # 7) Tests automatiques unitaires (si tests disponibles)
+      # 7) Validation de l'extension navigateur (manifest JSON + syntaxe JS)
+      - name: Validation de l'extension Chrome
+        run: |
+          python -c "import json; json.load(open('extension/manifest.json',encoding='utf-8')); print('manifest.json : OK')"
+          for f in extension/content.js extension/background.js extension/popup.js; do
+            node --check "$f"
+          done
+          echo "Extension Chrome : OK"
+
+      # 8) Tests automatiques unitaires (si tests disponibles)
       - name: Exécution des tests (pytest)
         run: |
           pip install -r requirements-dev.txt
@@ -92,5 +101,5 @@ jobs:
 
       - name: Compilation du code
         run: |
-          python -m py_compile app.py dl_engine.py downloader.py stream_dl.py
-          python -c "import app, dl_engine, downloader, stream_dl; print('Modules importables : OK')"
+          python -m py_compile app.py dl_engine.py downloader.py stream_dl.py local_server.py lm_link_utils.py
+          python -c "import app, dl_engine, downloader, stream_dl, local_server, lm_link_utils; print('Modules importables : OK')"

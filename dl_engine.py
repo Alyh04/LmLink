@@ -8,7 +8,10 @@ import time
 import collections
 from urllib.request import urlopen
 
+from lm_link_utils import pick_m3u8, parse_progress_line, safe_name, reformat_series_title as mk_se_title
+
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+DOWNLOADS_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
 DEBUG_PORT = 9222
 
 _PYTHON = os.path.join(APP_DIR, "venv", "Scripts", "python.exe")
@@ -139,38 +142,56 @@ class BrowserManager:
             self.proc = None
 
 
-def pick_m3u8(urls):
-    if not urls:
-        return None
-    master = [u for u in urls if "master" in u.lower() or "index" in u.lower()]
-    cand = master or urls
-    # préférer les URLs les plus longues / complètes
-    return sorted(set(cand), key=len)[-1]
-
+# pick_m3u8 est importé de lm_link_utils (sélection du meilleur flux m3u8).
 
 def scan_page(page):
-    """Renvoie (m3u8, playing, title) d'une page déjà ouverte."""
+    """Audite une page déjà ouverte : page principale + toutes ses iframes.
+
+    Renvoie (m3u8, playing, title).
+
+    L'audit traverse toutes les frames (le player d'un site de streaming est
+    souvent hébergé dans une iframe) afin de récupérer le flux .m3u8 sans
+    devoir ouvrir un nouvel onglet ni lancer une nouvelle navigation.
+    """
     m3u8 = None
     playing = False
     title = ""
+    urls = set()
+
     try:
-        page_tab = page
-        res = page_tab.evaluate(JS_SCAN)
+        frames = page.frames
     except Exception:
-        return None, False, ""
-    try:
-        m3u8 = pick_m3u8(res.get("urls", []))
-    except Exception:
-        m3u8 = None
-    playing = bool(res.get("playing"))
-    title = (res.get("realTitle") or res.get("title") or "").strip()
+        frames = [page.main_frame]
+    if not frames:
+        frames = [page.main_frame]
+
+    for frame in frames:
+        try:
+            res = frame.evaluate(JS_SCAN)
+        except Exception:
+            # Frames cross-origin parfois non évaluables -> on les ignore.
+            continue
+        try:
+            for u in res.get("urls", []):
+                if u:
+                    urls.add(u)
+        except Exception:
+            pass
+        if res.get("playing"):
+            playing = True
+        rt = (res.get("realTitle") or res.get("title") or "").strip()
+        if rt and not title:
+            title = rt
+
+    if urls:
+        m3u8 = pick_m3u8(list(urls))
     return m3u8, playing, title
 
 
 class HlsDownload:
     """Téléchargement d'un flux m3u8 via yt-dlp en sous-processus (pause/reprise)."""
 
-    def __init__(self, stream_url, title, referer, out_dir=APP_DIR, ffmpeg=None):
+    def __init__(self, stream_url, title, referer, out_dir=DOWNLOADS_DIR, ffmpeg=None):
         self.stream_url = stream_url
         self.title = title
         self.referer = referer
@@ -184,14 +205,12 @@ class HlsDownload:
         self._lines = collections.deque()
         self._reader_thread = None
         self._run = True
-        self.out_file = self._safe_name(title) + ".mp4"
+        self.filename_base = self._safe_name(mk_se_title(title))
+        self.out_file = self.filename_base + ".mp4"
 
     @staticmethod
     def _safe_name(name):
-        name = (name or "").strip() or "stream"
-        name = "".join(c for c in name if c not in '<>:"/\\|?*')
-        name = name[:120]
-        return name or "stream"
+        return safe_name(name)
 
     def _reader(self):
         try:
@@ -218,7 +237,7 @@ class HlsDownload:
                 "--progress-template",
                 "%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|"
                 "%(progress._downloaded_bytes_str)s|%(progress._total_bytes_estimate_str)s",
-                "-o", os.path.join(self.out_dir, self._safe_name(self.title) + ".%(ext)s"),
+                "-o", os.path.join(self.out_dir, self.filename_base + ".%(ext)s"),
                 "--merge-output-format", "mp4",
                 "--no-playlist", "--continue",
                 "--retries", "5", "--fragment-retries", "5", "--socket-timeout", "30",
@@ -292,22 +311,7 @@ class HlsDownload:
 
     def read_final_title(self):
         # après fin, on devine le fichier réellement produit
-        out = os.path.join(self.out_dir, self._safe_name(self.title) + ".mp4")
+        out = os.path.join(self.out_dir, self.filename_base + ".mp4")
         if os.path.isfile(out):
             return os.path.basename(out)
         return self.out_file
-
-
-def parse_progress_line(line):
-    """Parse '12.3%|1.2MiB/s|00:05|...' -> (pct, speed, eta)."""
-    parts = line.split("|")
-    if len(parts) < 3:
-        return None
-    pct_s = parts[0].strip().rstrip("%") or "0"
-    try:
-        pct = float(pct_s)
-    except Exception:
-        pct = 0.0
-    speed = parts[1].strip()
-    eta = parts[2].strip()
-    return pct, speed, eta

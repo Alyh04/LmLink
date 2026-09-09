@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <style>
+    body { width: 260px; font-family: Arial, sans-serif; font-size: 13px; margin: 0; padding: 12px; color: #222; }
+    h1 { font-size: 14px; margin: 0 0 8px; }
+    input { width: 100%; box-sizing: border-box; padding: 6px; margin: 6px 0; border: 1px solid #ccc; border-radius: 4px; }
+    button { width: 100%; padding: 8px; border: 0; border-radius: 4px; background: #e53935; color: #fff; cursor: pointer; font-size: 13px; }
+    button:disabled { background: #aaa; }
+    #status { margin-top: 8px; font-size: 12px; }
+    .ok { color: #2e7d32; }
+    .err { color: #c62828; }
+  </style>
+</head>
+<body>
+  <h1>LmLink — Téléchargement direct</h1>
+  <button id="page" style="background:#1e88e5;">⬇ Télécharger la vidéo de cette page</button>
+  <div style="margin:8px 0;border-top:1px solid #ddd;"></div>
+  <input id="url" type="text" placeholder="Coller une URL vidéo / m3u8" />
+  <button id="go">Télécharger à la meilleure qualité</button>
+  <div id="status">Vérification du serveur local…</div>
+  <script src="popup.js"></script>
+</body>
+</html>

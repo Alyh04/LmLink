@@ -47,6 +47,7 @@ Internet grâce à une résolution DNS alternative par **DoH** (DNS over HTTPS).
 | **Téléchargement** | Téléchargement multi-plateformes (yt-dlp), flux HLS des sites de streaming, téléchargements multiples simultanés, progression en temps réel, vitesse, temps restant, pause/reprise des flux, gestion de la liste (supprimer, effacer les terminés) |
 | **Conversion** | Conversion de tout fichier vidéo en MP3 (ffmpeg), choix du débit (128k–320k), suivi de progression par fichier |
 | **Clé d'une chanson** | Détection de la tonalité majeure/mineure, affichage du BPM, visualisation du chromagramme, % de confiance |
+| **Navigation (intégrée)** | Navigateur de test **intégré dans l'application** (quatrième onglet) : le Chromium persistant tourne en arrière-plan mais son affichage est rendu dans un panneau Tkinter via le protocole CDP — plus de fenêtre externe ni de nouvel onglet. Saisie d'URL, retour/avant/actualiser et interaction souris/clavier retransmise au navigateur. |
 
 ---
 
@@ -105,16 +106,97 @@ python app.py
 ## Utilisation
 
 1. **Onglet « Téléchargement »** : collez une URL, appuyez sur *Télécharger*.
-   Le lien est analysé, puis téléchargé. Pour les sites de streaming, un
-   navigateur s'ouvre : cliquez sur **PLAY** et le flux est intercepté et
-   téléchargé (pause/reprise possible).
+   Le lien est analysé, puis téléchargé (pause/reprise possible).
+
 2. **Onglet « Conversion MP4→MP3 »** : choisissez une vidéo, sélectionnez la
    qualité et lancez la conversion.
+
 3. **Onglet « Clé d'une chanson »** : choisissez un fichier audio/vidéo et
    lancez l'analyse de la tonalité et du BPM.
 
+4. **Onglet « Navigation »** : navigateur de test intégré. Saisissez une URL,
+   cliquez sur *Aller* (ou Entrée) et naviguez : le site s'affiche **directement
+   dans l'application**, sans ouvrir de fenêtre ni d'onglet externe. Les clics,
+   le défilement et le clavier sont retransmis au navigateur persistant.
+
+   Quand un téléchargement concerne un site de streaming, l'application ouvre
+   la page dans cet onglet (case « Afficher le navigateur de test dans
+   l'application » cochée) et lance automatiquement la lecture pour capturer le
+   flux.
+
 Les fichiers sont enregistrés dans le dossier de l'application (bouton
 *Ouvrir le dossier*).
+
+### Streaming — principe de fonctionnement
+
+Pour les sites de streaming, l'application pilote un **navigateur Chromium
+persistant** (profil `.browser_profile`, port CDP `9222`) :
+
+1. **Audit des onglets déjà ouverts** : l'application parcourt **toutes** les
+   pages **et leurs iframes** de ce navigateur. Elle récupère le flux
+   `.m3u8` déjà en cours de lecture **sans ouvrir de nouvel onglet** et sans
+   aucune action de l'utilisateur.
+2. **Lecture automatique** (si le flux n'est pas encore actif) : l'application
+   force elle-même la lecture de la vidéo (autoplay silencieux) — **aucun clic
+   sur PLAY n'est requis** — puis intercepte le flux réseau.
+3. **Téléchargement HLS** : dès que le flux est capté, le téléchargement
+   démarre (avec pause/reprise).
+
+> **Important** : le navigateur à utiliser pour regarder un film de streaming
+> doit être **celui lancé par l'application** (le navigateur persistant), afin
+> que l'app puisse y auditer et intercepter le flux. Un navigateur Chrome/Edge
+> ordinaire ouvert manuellement (sans port de débogage CDP) n'est **pas**
+> visible par l'application.
+
+> **Nouveau** : par défaut, ce navigateur persistant s'affiche **dans
+> l'application** (onglet « Navigation »), pas dans une fenêtre externe. Décochez
+> la case « Afficher le navigateur de test dans l'application » pour revenir à
+> l'ancien comportement (fenêtre séparée).
+
+---
+
+## Packaging : exécutable Windows (.exe)
+
+Pour utiliser l'application sur n'importe quel PC Windows **sans Python ni
+VS Code**, un exécutable autonome est fourni (tout est embarqué) :
+
+```powershell
+# Depuis un invité de commandes ou PowerShell, à la racine du projet
+.\build_exe.ps1
+```
+
+Le résultat est un fichier unique : `dist\TelechargeurUniversel.exe`.
+Il suffit de le copier / l'installer sur le PC cible pour l'utiliser.
+
+> **Note streaming** : l'exécutable utilise le navigateur Chromium persistant
+> ou, à défaut, un Chrome/Edge installé sur le PC. Les autres fonctionnalités
+> (yt-dlp, conversion, clé d'une chanson) fonctionnent sans navigateur.
+
+---
+
+## Variante ligne de commande (headless) & Docker
+
+Une interface **CLI** sans graphique est disponible :
+
+```bash
+python cli.py download "https://..." --outdir ./telechargements
+python cli.py convert video.mp4 --bitrate 192k
+python cli.py ffmpeg
+```
+
+Le fichier `Dockerfile` fournit une image reproductible (Python 3.12 slim +
+ffmpeg + Chromium Playwright) pour exécuter cette variante CLI, lancer les
+tests et préparer un build.
+
+```bash
+docker build -t telechargeur-universel .
+docker run --rm -v "$PWD:/app/out" telechargeur-universel python cli.py download "URL" --outdir /app/out
+```
+
+> **Pourquoi pas l'interface graphique dans Docker ?** Docker est *headless* :
+> un conteneur ne peut pas afficher simplement une fenêtre Windows/Linux. La
+> portabilité de l'interface passe donc par l'exécutable **.exe** (PyInstaller),
+> et le conteneur sert à la variante **CLI**.
 
 ---
 
@@ -123,13 +205,27 @@ Les fichiers sont enregistrés dans le dossier de l'application (bouton
 ```
 LmLink/
 ├── app.py                  # Interface graphique Tkinter (point d'entrée)
+├── browser_view.py         # Navigateur de test intégré (rendu CDP dans un panneau Tkinter)
+├── cli.py                  # Variante ligne de commande (headless) : download / convert
 ├── dl_engine.py            # Moteur de téléchargement (navigateur persistant CDP, HLS, pause/reprise)
 ├── downloader.py           # Couche CLI : téléchargement universel via yt-dlp
 ├── stream_dl.py            # Script CLI : extraction d'un flux m3u8 via Playwright
+├── local_server.py         # Serveur HTTP local (endpoint de l'extension navigateur)
+├── lm_link_utils.py        # Fonctions partagées (ffmpeg, m3u8, DoH, noms de fichiers, etc.)
 ├── requirements.txt        # Dépendances de production
 ├── requirements-dev.txt    # Dépendances de développement (tests, lint)
+├── Dockerfile              # Image reproductible (CLI headless + tests + build)
+├── .dockerignore
+├── build_exe.ps1           # Construction de l'exécutable Windows autonome (PyInstaller)
 ├── .flake8                 # Configuration du linter flake8
 ├── .gitignore              # Fichiers exclus du dépôt
+├── extension/              # Extension Chrome (téléchargement direct)
+│   ├── manifest.json
+│   ├── background.js
+│   ├── content.js
+│   ├── popup.html / popup.js
+│   └── icons/
+├── make_icons.py           # Générateur d'icônes de l'extension
 ├── tests/                  # Tests unitaires
 │   ├── conftest.py
 │   └── test_app.py
@@ -137,6 +233,33 @@ LmLink/
     └── workflows/
         └── ci.yml          # Pipeline d'intégration continue (GitHub Actions)
 ```
+
+---
+
+## Extension Chrome « LmLink — Téléchargement direct »
+
+Une **extension navigateur** permet de télécharger directement la vidéo d'une
+page d'un simple clic, à la meilleure qualité, **sans utiliser l'interface de
+l'application et sans ouvrir de nouvel onglet**.
+
+### Installation (mode développeur)
+1. Lancer l'application au moins une fois (elle démarre le serveur local
+   `http://127.0.0.1:8765`).
+2. Ouvrir Chrome → `chrome://extensions` → activer **Mode développeur**.
+3. Cliquer **Charger l'extension non empaquetée** et sélectionner le dossier
+   `extension/` du projet.
+4. Épingler l'icône **LmLink** dans la barre d'outils (optionnel).
+
+### Utilisation
+- Sur une page contenant une vidéo (y compris un player hébergé dans une
+  iframe), un **bouton blanc « ⬇ » rouge** apparaît en bas à droite.
+- Cliquer dessus → le flux `.m3u8` est détecté et **téléchargé en meilleure
+  qualité** dans le dossier de l'application.
+- Via l'icône de l'extension : coller une URL (vidéo ou `.m3u8`) et cliquer
+  **Télécharger**.
+
+> Le téléchargement est effectué par l'application **LmLink** (via le serveur
+> local + yt-dlp/ffmpeg). L'application doit donc être lancée.
 
 ---
 
@@ -151,6 +274,8 @@ LmLink/
 | **ffmpeg / imageio-ffmpeg** | Fusion audio/vidéo et conversion MP4→MP3 |
 | **librosa + numpy** | Analyse audio (chromagramme, détection de clé, BPM) |
 | **soundfile** | Lecture de fichiers audio pour l'analyse |
+| **Pillow (PIL)** | Rendu du navigateur de test intégré (captures CDP → image Tkinter) |
+| **PyInstaller** | Construction de l'exécutable Windows autonome (.exe) |
 | **Git / GitHub Actions** | Gestion de versions et intégration continue |
 
 ---
@@ -195,7 +320,7 @@ pytest -v
 flake8 app.py dl_engine.py downloader.py stream_dl.py
 ```
 
-Résultat actuel : **12 tests, tous verts** · **flake8 : 0 erreur**.
+Résultat actuel : **38 tests, tous verts** · **flake8 : 0 erreur**.
 
 ---
 

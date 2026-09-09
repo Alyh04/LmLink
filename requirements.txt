@@ -10,6 +10,7 @@ librosa>=1.0.0
 soundfile>=0.14.0
 numpy>=2.5.2
 imageio-ffmpeg>=0.6.0
+Pillow>=10.0.0
 
 # ---------- Dépendances de développement ----------
 # Pour l'exécution des tests et le linting en CI

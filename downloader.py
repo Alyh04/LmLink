@@ -2,68 +2,19 @@ import subprocess
 import sys
 import shutil
 import os
-import socket
-import json
 import asyncio
-from urllib.request import urlopen
+import time
 from urllib.parse import urlparse, urlencode, parse_qs, urlunparse
 
-
-def _doh_resolve(hostname):
-    try:
-        url = "https://cloudflare-dns.com/dns-query?name=" + hostname + "&type=A&type=AAAA"
-        req = urlopen(url, timeout=15)
-        data = json.loads(req.read().decode())
-        ips = [a["data"] for a in data.get("Answer", []) if a.get("data")]
-        return ips
-    except Exception:
-        try:
-            url = "https://dns.google/resolve?name=" + hostname + "&type=A"
-            data = json.loads(urlopen(url, timeout=15).read().decode())
-            return [a["data"] for a in data.get("Answer", []) if a.get("type") == 1 and a.get("data")]
-        except Exception:
-            return []
-
-
-_original_getaddrinfo = socket.getaddrinfo
-
-
-def _patched_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
-    try:
-        return _original_getaddrinfo(host, port, family, type, proto, flags)
-    except socket.gaierror:
-        ips = _doh_resolve(host)
-        if not ips:
-            raise
-        results = []
-        for ip in ips:
-            try:
-                results.extend(_original_getaddrinfo(ip, port, family, type, proto, flags))
-            except Exception:
-                continue
-        if results:
-            return results
-        raise
+import lm_link_utils
 
 
 def enable_doh():
-    try:
-        socket.getaddrinfo = _patched_getaddrinfo
-        print("[+] Résolveur DNS alternatif (DoH) activé pour contourner les blocages.\n")
-    except Exception as e:
-        print(f"[!] Impossible d'activer DoH : {e}")
-
-
-def clean_url(url):
-    parsed = urlparse(url)
-    params = parse_qs(parsed.query)
-    for key in ["list", "index", "start_radio"]:
-        params.pop(key, None)
-    cleaned = parsed._replace(query=urlencode(params, doseq=True))
-    return urlunparse(cleaned)
+    lm_link_utils.enable_doh()
 
 
 def find_ffmpeg():
+    """Localise ffmpeg (PATH ou imageio-ffmpeg) ; tente l'installation sinon."""
     found = shutil.which("ffmpeg")
     if found:
         return found
@@ -73,11 +24,19 @@ def find_ffmpeg():
         subprocess.check_call(
             [sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "imageio-ffmpeg"],
         )
-        import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
+        return lm_link_utils.find_ffmpeg()
     except Exception as e:
-        print(f"[!] Échec de l'installation de ffmpeg : {e}")
+        print("[!] Échec de l'installation de ffmpeg : {0}".format(e))
         return None
+
+
+def clean_url(url):
+    parsed = urlparse(url)
+    params = parse_qs(parsed.query)
+    for key in ["list", "index", "start_radio"]:
+        params.pop(key, None)
+    cleaned = parsed._replace(query=urlencode(params, doseq=True))
+    return urlunparse(cleaned)
 
 
 def find_browser_cookies():
@@ -214,6 +173,7 @@ def download_from_platform(url, ffmpeg, browser):
         attempts.append(no_cookie_opts)
 
     last_err = None
+    max_transient_tries = 4
     for attempt in attempts:
         try:
             ydl = yt_dlp.YoutubeDL(attempt)
@@ -221,22 +181,35 @@ def download_from_platform(url, ffmpeg, browser):
             last_err = e
             print(f"[!] Initialisation impossible ({e}) — nouvel essai sans cookies.\n")
             continue
-        try:
-            with ydl:
-                info = ydl.extract_info(url, download=True)
-                title = info.get("title", "video")
-                ext = info.get("ext", "mp4")
-                print(f"\nTerminé ! Fichier sauvegardé : {title}.{ext}")
-                return True
-        except yt_dlp.utils.DownloadError as e:
-            last_err = e
-            if "requested login" in str(e).lower() or "log in" in str(e).lower() or "certain audiences" in str(e).lower():
-                print("[!] Connexion requise — nouvel essai avec les cookies du navigateur.\n")
-                continue
-            break
-        except Exception as e:
-            last_err = e
-            break
+        transient_left = max_transient_tries
+        should_retry_next_attempt = False
+        while True:
+            try:
+                with ydl:
+                    info = ydl.extract_info(url, download=True)
+                    title = info.get("title", "video")
+                    ext = info.get("ext", "mp4")
+                    print(f"\nTerminé ! Fichier sauvegardé : {title}.{ext}")
+                    return True
+            except yt_dlp.utils.DownloadError as e:
+                msg = str(e).lower()
+                if "requested login" in msg or "log in" in msg or "certain audiences" in msg:
+                    print("[!] Connexion requise — nouvel essai avec les cookies du navigateur.\n")
+                    should_retry_next_attempt = True
+                    break
+                if lm_link_utils.is_transient_error(msg) and transient_left > 0:
+                    transient_left -= 1
+                    print("[!] Erreur transitoire de l'extracteur — nouvelle tentative...\n")
+                    time.sleep(2)
+                    continue
+                last_err = e
+                break
+            except Exception as e:
+                last_err = e
+                break
+        if should_retry_next_attempt:
+            continue
+        break
 
     print("\nErreur de téléchargement : le lien est peut-être invalide, privé ou non supporté.")
     print(f"Détails : {last_err}")

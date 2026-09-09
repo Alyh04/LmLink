@@ -567,6 +567,23 @@ LmLink/
 - Introduction éventuelle d'une base SQLite pour l'historique des téléchargements
   (liste persistée), sans base serveur lourde.
 
+## 9.6 Extension navigateur (LmLink — Téléchargement direct)
+
+Ajout d'une **extension Chrome (Manifest V3)** qui capture le flux vidéo de la
+page courante et le **télécharge d'un simple clic** à la meilleure qualité,
+sans ouvrir de nouvel onglet ni nécessiter d'intervention sur l'UI de l'app.
+
+- **`extension/`** : `manifest.json`, `content.js` (détection du flux `.m3u8`
+  + interception `fetch`/`XHR` + bouton flottant), `background.js` (relais vers
+  le serveur local), `popup.html/js` (téléchargement manuel), `icons/`.
+- **`local_server.py`** : serveur HTTP local (`127.0.0.1:8765`) démarré par
+  l'application ; endpoint `POST /download` qui lance le téléchargement via
+  yt-dlp + ffmpeg (`/ping` pour la santé, `/download/<id>` pour l'avancement).
+- Avantages : UX « à la IDM », aucune ouverture d'onglet, aucune manipulation
+  complexe, capture fiable du flux quelle que soit son origine (iframe comprise).
+
+> Dépendance : uniquement `yt_dlp` (déjà présent) — aucune nouvelle dépendance.
+
 ---
 
 # 10. Livrables
@@ -582,14 +599,16 @@ LmLink/
 | Pipeline CI complet | `.github/workflows/ci.yml` |
 | README professionnel | `README.md` |
 | Fichiers à modifier / créés | `.gitignore`, `requirements.txt`, `requirements-dev.txt`, `.flake8`, `tests/`, `.github/` |
-| Nouvelles fonctionnalités recommandées | §9 (packaging, logging, config, découpage, API optionnelle) |
+| Nouvelles fonctionnalités recommandées | §9 (packaging, logging, config, découpage, API optionnelle, **extension navigateur**) |
 | Plan de présentation devant jury | §10.3 |
 
 ## 10.2 Fichiers créés / modifiés dans le projet
 
 - **Créés** : `README.md`, `.gitignore`, `requirements.txt`,
   `requirements-dev.txt`, `.flake8`, `docs/RAPPORT.md`,
-  `.github/workflows/ci.yml`, `tests/conftest.py`, `tests/test_app.py`.
+  `.github/workflows/ci.yml`, `tests/conftest.py`, `tests/test_app.py`,
+  `tests/test_local_server.py`, `local_server.py`, `extension/` (extension
+  Chrome : manifest, content, background, popup, icônes), `make_icons.py`.
 - **Modifiés (nettoyage sûr, sans changement de comportement)** : `app.py`
   (imports inutilisés supprimés, variable morte retirée), `dl_engine.py`
   (imports inutilisés supprimés, lignes longues découpées), `downloader.py`
