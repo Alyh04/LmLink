@@ -3,35 +3,22 @@
 L'extension Chrome « LmLink » ne peut pas télécharger directement un flux
 vidéo (contraintes de sécurité d'un navigateur). Elle envoie donc l'URL du
 flux (m3u8) ou de la page à ce serveur local, intégré à l'application, qui
-lance le téléchargement via yt-dlp + ffmpeg en meilleure qualité.
+transmet la demande à l'interface (voir app.py -> DownloaderApp._poll).
 
 Endpoints :
-    GET  /ping                  -> { "ok": true }           (santé du serveur)
-    POST /download              -> { "ok": true, "job": id }  (démarre un téléchargement)
-    GET  /download/<job_id>     -> état d'avancement du job
-
-Ce module ne doit pas être importé au niveau racine de l'app : il est démarré
-en arrière-plan au lancement de l'interface (voir app.py -> DownloaderApp).
+    GET  /ping       -> { "ok": true }   (santé du serveur)
+    POST /download   -> { "ok": true, "accepted": true }  (démarre un téléchargement)
 """
 
 import json
-import os
 import threading
 import time
-import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-import yt_dlp
-
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-DOWNLOADS_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
 PORT = 8765
 
-_JOBS = {}
-_JOBS_LOCK = threading.Lock()
-
 # File des téléchargements demandés par l'extension et non encore traités par
-# l'interface. Le serveur ne télécharge plus lui-même : il transmet la demande
+# l'interface. Le serveur ne télécharge pas lui-même : il transmet la demande
 # à l'application (qui l'affiche dans la liste et lance le pipeline habituel).
 _PENDING = []
 _PENDING_LOCK = threading.Lock()
@@ -44,83 +31,11 @@ def _notify(url, kind, referer):
 
 
 def drain_pending():
-    """Renvoie et vide les demandes pendantes : [(url, kind, referer), ...]."""
+    """Renvoie et vide les demandes pendantes."""
     with _PENDING_LOCK:
         items = _PENDING[:]
         _PENDING.clear()
     return items
-
-
-def _find_ffmpeg():
-    import shutil
-    f = shutil.which("ffmpeg")
-    if f:
-        return f
-    try:
-        import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
-    except Exception:
-        return None
-
-
-def _safe_name(name):
-    name = (name or "").strip() or "stream"
-    name = "".join(c for c in name if c not in '<>:"/\\|?*')
-    return (name or "stream")[:120]
-
-
-class DownloadJob:
-    """Représente un téléchargement lancé par l'extension."""
-
-    def __init__(self, url, kind, out_dir):
-        self.id = uuid.uuid4().hex[:12]
-        self.url = url
-        self.kind = kind  # "m3u8" ou "page"
-        self.status = "queued"
-        self.progress = 0.0
-        self.file = ""
-        self.error = ""
-        self.out_dir = out_dir
-        self.thread = threading.Thread(target=self._run, daemon=True)
-
-    def start(self):
-        self.status = "downloading"
-        self.thread.start()
-        return self
-
-    def _run(self):
-        ffmpeg = _find_ffmpeg()
-        opts = {
-            "outtmpl": os.path.join(self.out_dir, "%(title)s.%(ext)s"),
-            "merge_output_format": "mp4",
-            "noplaylist": True,
-            "socket_timeout": 30,
-            "retries": 5,
-            "fragment_retries": 5,
-        }
-        if ffmpeg:
-            opts["ffmpeg_location"] = ffmpeg
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(self.url, download=True)
-                title = info.get("title", "stream")
-                ext = info.get("ext", "mp4")
-                self.file = f"{_safe_name(title)}.{ext}"
-            self.status = "done"
-        except Exception as e:  # noqa: BLE001
-            self.status = "error"
-            self.error = str(e)
-
-    def as_dict(self):
-        return {
-            "id": self.id,
-            "url": self.url,
-            "kind": self.kind,
-            "status": self.status,
-            "progress": round(self.progress, 1),
-            "file": self.file,
-            "error": self.error,
-        }
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -155,15 +70,6 @@ class _Handler(BaseHTTPRequestHandler):
         if self.path == "/ping":
             self._send_json({"ok": True, "port": PORT})
             return
-        if self.path.startswith("/download/"):
-            job_id = self.path.split("/")[-1]
-            with _JOBS_LOCK:
-                job = _JOBS.get(job_id)
-            if job is None:
-                self._send_json({"ok": False, "error": "job introuvable"}, 404)
-                return
-            self._send_json({"ok": True, "job": job.as_dict()})
-            return
         self._send_json({"ok": False, "error": "endpoint inconnu"}, 404)
 
     def do_POST(self):
@@ -178,8 +84,6 @@ class _Handler(BaseHTTPRequestHandler):
             if not (url.startswith("http://") or url.startswith("https://")):
                 self._send_json({"ok": False, "error": "URL invalide : " + url[:60]}, 400)
                 return
-            # On ne télécharge pas ici : on transmet la demande à l'application
-            # qui l'affiche dans sa liste et le traite par son pipeline habituel.
             _notify(url, kind, referer)
             self._send_json({"ok": True, "accepted": True}, 202)
             return

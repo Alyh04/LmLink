@@ -17,19 +17,6 @@ if (-not (Test-Path -LiteralPath $py)) {
     $py = "python"
 }
 
-Write-Host "==> Préparation de l'icône éventuelle..." -ForegroundColor Cyan
-
-# Icône : on régénère les icônes si le script existe (sinon _internal/x)
-$icon = Join-Path $root "dist\app.ico"
-if (-not (Test-Path -LiteralPath $icon)) {
-    $icoSrc = Join-Path $root "extension\icons"
-    if (Test-Path -LiteralPath $icoSrc) {
-        # Tkinter ne peut pas générer d'ico en CLI simplement ; on laisse
-        # PyInstaller sans icône spécifique si aucune n'est fournie.
-        Write-Host "  Aucune icône .ico trouvée - l'exe utilisera l'icône par défaut."
-    }
-}
-
 Write-Host "==> Construction de l'exécutable (onefile)..." -ForegroundColor Cyan
 
 # --hidden-imports pour les modules chargés dynamiquement (playwright, libs)
@@ -42,7 +29,7 @@ Write-Host "==> Construction de l'exécutable (onefile)..." -ForegroundColor Cya
     --add-data "$root\extension;extension" `
     --hidden-import "browser_view" `
     --hidden-import "dl_engine" `
-    --hidden-import "download" `
+    --hidden-import "downloader" `
     --hidden-import "local_server" `
     --hidden-import "lm_link_utils" `
     --hidden-import "stream_dl" `

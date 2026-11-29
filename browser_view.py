@@ -16,6 +16,7 @@ import tkinter as tk
 from tkinter import ttk
 
 import dl_engine
+from lm_link_utils import USER_AGENT, autostart_playback
 
 VIEWPORT_W = 1280
 VIEWPORT_H = 800
@@ -44,8 +45,7 @@ class BrowserViewer:
 
         self.go_btn = ttk.Button(bar, text="Aller", command=self._go)
         self.go_btn.pack(side="left")
-        ttk.Button(bar, text="Navigateur affiché : ON", command=self._close_browser,
-                   state="disabled").pack(side="left", padx=4)
+        ttk.Label(bar, text="Navigateur affiché : ON").pack(side="left", padx=4)
 
         # ---- zone d'affichage ----
         self.canvas = tk.Canvas(self.frame, bg="#2b2b2b", highlightthickness=1,
@@ -67,6 +67,12 @@ class BrowserViewer:
         self._playwright = None
         self._stream_callback = None
         self._autoplay = False
+        self._seen_streams = set()
+        self._page_check_started = None
+        self._player_opened_for = None
+        self._stream_deadline = None
+        self._resolved_from = set()
+        self._last_autoplay = 0.0
 
         self._bind_input()
 
@@ -79,11 +85,14 @@ class BrowserViewer:
         self._worker.start()
 
     def set_stream_callback(self, callback):
-        """callback(m3u8, title) appelé quand un flux est détecté sur la page."""
+        """callback(m3u8, title, referer) appelé quand un flux est détecté."""
         self._stream_callback = callback
 
     def set_autoplay(self, enabled):
         self._autoplay = enabled
+        if not enabled:
+            self._page_check_started = None
+            self._stream_deadline = None
 
     def navigate(self, url):
         self._cmd_queue.put(("navigate", url))
@@ -92,8 +101,12 @@ class BrowserViewer:
         return self._run and self._page is not None
 
     def stop(self):
+        """Arrête le thread Playwright proprement (évite les EPIPE à la fermeture)."""
         self._run = False
         self._cmd_queue.put(("stop", None))
+        worker = getattr(self, "_worker", None)
+        if worker and worker.is_alive():
+            worker.join(timeout=3)
 
     def _history(self, delta):
         def go():
@@ -110,9 +123,6 @@ class BrowserViewer:
                 url = "https://" + url
             self.url_var.set(url)
             self.navigate(url)
-
-    def _close_browser(self):
-        pass
 
     # ---------- interface Tkinter ----------
     def _bind_input(self):
@@ -197,8 +207,7 @@ class BrowserViewer:
             browser = playwright.chromium.connect_over_cdp(
                 "http://127.0.0.1:{0}".format(dl_engine.DEBUG_PORT))
             ctx = browser.contexts[0] if browser.contexts else browser.new_context(
-                user_agent=("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                            "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"),
+                user_agent=USER_AGENT,
                 locale="fr-FR", viewport={"width": VIEWPORT_W, "height": VIEWPORT_H})
             page = ctx.new_page()
             self._page = page
@@ -212,13 +221,21 @@ class BrowserViewer:
                     u = resp.url
                 except Exception:
                     return
-                if ".m3u8" in u and ("master" in u or "chunk" in u or "index" in u):
-                    if self._stream_callback:
-                        try:
-                            _, _, t = dl_engine.scan_page(page)
-                        except Exception:
-                            t = ""
-                        self._stream_callback(u, t)
+                if ".m3u8" not in u.lower() or u in self._seen_streams:
+                    return
+                if not self._autoplay or not self._stream_callback:
+                    return
+                self._seen_streams.add(u)
+                # scan_page choisit la meilleure URL (master/index) parmi celles
+                # déjà vues, y compris dans les frames cross-origin.
+                try:
+                    stream, _, title = dl_engine.scan_page(page)
+                except Exception:
+                    stream, title = u, ""
+                self._autoplay = False
+                self._page_check_started = None
+                self._stream_deadline = None
+                self._stream_callback(stream or u, title, page.url)
             page.on("response", on_resp)
 
             last_shot = 0.0
@@ -232,6 +249,15 @@ class BrowserViewer:
                     pass
 
                 now = time.time()
+                if self._autoplay and self._page is not None:
+                    # Le player peut apparaître après le chargement initial.
+                    if now - self._last_autoplay >= 2.0:
+                        self._last_autoplay = now
+                        autostart_playback(page)
+                    self._check_page(page, now)
+                    if self._stream_deadline and now > self._stream_deadline:
+                        self._error("Aucun flux vidéo détecté après 60 secondes "
+                                    "(lecteur bloqué ou flux indisponible).")
                 if now - last_shot >= 0.25:
                     last_shot = now
                     try:
@@ -243,53 +269,81 @@ class BrowserViewer:
         finally:
             self._page = None
             try:
-                if browser:
-                    # on ne ferme pas le navigateur persistant, juste la page
-                    pass
                 if playwright:
+                    # Le navigateur persistant reste ouvert (sessions des sites).
                     playwright.stop()
             except Exception:
                 pass
             self._run = False
 
-    def _autostart_playback(self, page):
-        try:
-            res = page.evaluate("""() => {
-              const tryPlay = (doc) => {
-                let started = false;
-                const vids = doc.querySelectorAll ? doc.querySelectorAll('video') : [];
-                for (const v of vids) {
-                  try {
-                    v.muted = true; v.controls = true; v.autoplay = true;
-                    v.setAttribute('playsinline', '');
-                    v.setAttribute('webkit-playsinline', '');
-                    const pr = v.play();
-                    if (pr && pr.catch) pr.catch(()=>{});
-                    if (!v.paused && !v.ended) started = true;
-                  } catch (e) {}
-                }
-                const btns = doc.querySelectorAll ? doc.querySelectorAll('button') : [];
-                for (const b of btns) {
-                  const t = ((b.innerText||'') + ' ' + (b.ariaLabel||'')).toLowerCase();
-                  if (t.includes('play') || t.trim() === '\u25b6' || t.includes('lecture')) {
-                    try { b.click(); } catch(e){}
-                  }
-                }
-                return started;
-              };
-              let ok = tryPlay(document);
-              const frames = document.querySelectorAll('iframe');
-              for (const f of frames) {
-                try { if (f.contentDocument) ok = tryPlay(f.contentDocument) || ok; } catch (e) {}
-              }
-              return ok;
-            }""")
-            return bool(res)
-        except Exception:
-            return False
+    def _log(self, msg):
+        if self.out_queue:
+            self.out_queue.put(("viewer_log", msg))
+
+    def _error(self, msg):
+        self._autoplay = False
+        self._page_check_started = None
+        self._stream_deadline = None
+        if self.out_queue:
+            self.out_queue.put(("viewer_error", msg))
+
+    def _check_page(self, page, now):
+        """Ouvre le lecteur d'une fiche film ou signale une page sans lecteur."""
+        started = self._page_check_started
+        if not started:
+            return
+        elapsed = now - started
+        if elapsed < 2.0:
+            return
+        state = dl_engine.page_state(page)
+        if state["streams"] or state["videos"]:
+            self._page_check_started = None  # lecteur déjà chargé
+            if self._stream_deadline is None:
+                self._stream_deadline = now + 60
+            return
+        player, label = dl_engine.find_player_option(page)
+        if player and self._player_opened_for != player:
+            self._player_opened_for = player
+            self._page_check_started = None
+            self._log("Lecteur détecté ({0}) — ouverture automatique...".format(label or "vidéo"))
+            try:
+                page.goto(player, wait_until="domcontentloaded", timeout=60000)
+            except Exception as e:
+                self._error("Ouverture du lecteur impossible : {0}".format(e))
+                return
+            autostart_playback(page)
+            self._page_check_started = time.time()
+            return
+        # Les anciens liens `/123456-slug` renvoient la page d'accueil : on
+        # recherche le `?newsid=` actuel avant de déclarer l'erreur.
+        if page.url not in self._resolved_from:
+            self._resolved_from.add(page.url)
+            resolved = dl_engine.resolve_legacy_url(page, page.url, log=self._log)
+            if resolved != page.url:
+                self._seen_streams.clear()
+                self._player_opened_for = None
+                self._stream_deadline = None
+                self._page_check_started = time.time()
+                self._log("Ancien lien résolu — ouverture de la fiche actuelle.")
+                try:
+                    page.goto(resolved, wait_until="domcontentloaded", timeout=60000)
+                except Exception as e:
+                    self._error("Ouverture du nouveau lien impossible : {0}".format(e))
+                return
+        if elapsed > 10.0:
+            self._error(
+                "Aucun lecteur vidéo trouvé sur cette page. "
+                "Le lien est peut-être obsolète ou la page a changé de format."
+            )
 
     def _handle_cmd(self, page, cmd, arg):
         if cmd == "navigate":
+            self._seen_streams.clear()
+            self._resolved_from.clear()
+            self._page_check_started = time.time() if self._autoplay else None
+            self._player_opened_for = None
+            self._stream_deadline = None
+            self._last_autoplay = 0.0
             try:
                 page.goto(arg, wait_until="load", timeout=60000)
                 if self.out_queue:
@@ -297,7 +351,7 @@ class BrowserViewer:
             except Exception:
                 pass
             if self._autoplay:
-                self._autostart_playback(page)
+                autostart_playback(page)
         elif cmd == "history":
             try:
                 if arg < 0:

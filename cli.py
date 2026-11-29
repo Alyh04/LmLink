@@ -11,26 +11,16 @@ import os
 import subprocess
 import sys
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+from lm_link_utils import find_ffmpeg
+
 DOWNLOADS_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
-
-
-def find_ffmpeg():
-    import shutil
-    found = shutil.which("ffmpeg")
-    if found:
-        return found
-    import lm_link_utils
-    return lm_link_utils.find_ffmpeg()
 
 
 def cmd_download(url, outdir):
     import lm_link_utils
     lm_link_utils.enable_doh(verbose=False)
     os.makedirs(outdir, exist_ok=True)
-    sys.path.insert(0, APP_DIR)
     import downloader
-    downloader.enable_doh()
     old = os.getcwd()
     os.chdir(outdir)
     try:

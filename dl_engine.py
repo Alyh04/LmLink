@@ -1,14 +1,19 @@
 """Moteur de téléchargement avec navigateur persistant (CDP) et pause/reprise."""
 
 import os
+import re
 import subprocess
 import sys
 import threading
 import time
 import collections
+from urllib.parse import urlencode, urlparse
 from urllib.request import urlopen
 
-from lm_link_utils import pick_m3u8, parse_progress_line, safe_name, reformat_series_title as mk_se_title
+from lm_link_utils import (
+    USER_AGENT, audio_quality, normalize_mode, pick_m3u8, parse_progress_line,
+    safe_name, ytdlp_format, reformat_series_title as mk_se_title,
+)
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DOWNLOADS_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
@@ -51,12 +56,136 @@ JS_SCAN = r"""
 }
 """
 
+# État d'une fiche film : lecteur intégré, options de version, flux déjà actif.
+PAGE_STATE_JS = r"""
+() => {
+  let options = [];
+  try {
+    options = [...document.querySelectorAll('[data-url]')].map(e => ({
+      url: (e.getAttribute('data-url') || '').trim(),
+      label: (e.innerText || e.textContent || '').trim()
+    }));
+  } catch (e) {}
+  let videos = 0;
+  try { videos = document.querySelectorAll('video').length; } catch (e) {}
+  let streams = [];
+  try {
+    for (const e of performance.getEntriesByType('resource')) {
+      if (/\.m3u8/i.test(e.name)) streams.push(e.name);
+    }
+  } catch (e) {}
+  return { options, videos, streams, title: document.title || '' };
+}
+"""
+
+# Anciens liens `/123456-slug-du-film` devenus des soft 404 (page d'accueil).
+_LEGACY_PATH_RE = re.compile(r"^/(\d+)-([^/]+?)/?$")
+_FS_HOSTS = {"french-stream.net", "www.french-stream.net", "french-stream.one",
+             "www.french-stream.one", "french-stream.lol", "www.french-stream.lol"}
+_STOP_WORDS = {"film", "streaming", "complet", "comp", "en", "stream", "vf",
+               "vostfr", "vrai", "whole", "movie"}
+
+SEARCH_RESULTS_JS = r"""
+(tokens) => {
+  const out = [];
+  for (const a of document.querySelectorAll('a[href*="newsid="]')) {
+    let title = a.getAttribute('alt') || '';
+    const box = a.closest('.short-item, .search-result, .item, .story');
+    if (!title && box) {
+      const t = box.querySelector('.short-title, h2, h3, a');
+      if (t) title = (t.getAttribute('alt') || t.textContent || '').trim();
+    }
+    if (!title) title = (a.textContent || '').trim();
+    title = (title || '').replace(/\s+/g, ' ').trim();
+    const lower = title.toLowerCase();
+    let score = 0;
+    for (const w of tokens) {
+      if (w.length >= 3 && lower.includes(w)) score++;
+    }
+    if (score > 0) out.push({url: a.href, title, score});
+  }
+  out.sort((a, b) => b.score - a.score || b.title.length - a.title.length);
+  const seen = new Set();
+  return out.filter(x => {
+    if (seen.has(x.url)) return false;
+    seen.add(x.url);
+    return true;
+  }).slice(0, 5);
+}
+"""
+
+
+def legacy_film_queries(url):
+    """Renvoie les requêtes de recherche déduites d'un ancien lien de fiche."""
+    try:
+        parsed = urlparse(url or "")
+    except Exception:
+        return []
+    if (parsed.hostname or "").lower() not in _FS_HOSTS:
+        return []
+    match = _LEGACY_PATH_RE.match(parsed.path or "")
+    if not match:
+        return []
+    words = [w for w in re.split(r"[-_]+", match.group(2)) if w]
+    if not words:
+        return []
+    cleaned = [w for w in words if w.lower() not in _STOP_WORDS]
+    queries = []
+    for parts in (cleaned, words):
+        query = " ".join(parts)
+        if query and query.lower() not in [q.lower() for q in queries]:
+            queries.append(query)
+    return queries
+
+
+def resolve_legacy_url(page, url, log=None):
+    """Résout un ancien lien `/123456-slug` vers le `?newsid=` actuel.
+
+    Le site renvoie la page d'accueil pour ces anciens liens. On interroge alors
+    son moteur de recherche interne avec le slug, puis on choisit le résultat
+    dont le titre partage le plus de mots. Renvoie l'URL d'origine si rien n'est
+    trouvé, pour laisser les messages d'erreur habituels faire leur travail.
+    """
+    queries = legacy_film_queries(url)
+    if not queries or not page:
+        return url
+
+    def _log(msg):
+        if log:
+            try:
+                log(msg)
+            except Exception:
+                pass
+
+    for query in queries:
+        tokens = [w.lower() for w in query.split()
+                  if w.lower() not in _STOP_WORDS and len(w) >= 3]
+        if not tokens:
+            continue
+        search_url = "https://french-stream.net/index.php?" + urlencode({
+            "do": "search", "subaction": "search", "story": query,
+        })
+        _log("Ancien lien détecté — recherche du film : " + query)
+        try:
+            page.goto(search_url, wait_until="domcontentloaded", timeout=45000)
+            results = page.evaluate(SEARCH_RESULTS_JS, tokens) or []
+        except Exception:
+            continue
+        for result in results:
+            resolved = (result or {}).get("url")
+            if resolved and resolved != url:
+                _log("Nouveau lien trouvé : {0} — {1}".format(
+                    (result.get("title") or "film")[:70], resolved))
+                return resolved
+    return url
+
 
 def _cdp_version_timeout(port, timeout=1.5):
     try:
-        return urlopen(f"http://127.0.0.1:{port}/json/version", timeout=timeout)
+        with urlopen(f"http://127.0.0.1:{port}/json/version", timeout=timeout):
+            return True
     except Exception:
-        return None
+        return False
 
 
 def _chromium_exe():
@@ -86,7 +215,7 @@ class BrowserManager:
         self.user_data = os.path.join(APP_DIR, ".browser_profile")
 
     def is_running(self):
-        return _cdp_version_timeout(self.port) is not None
+        return _cdp_version_timeout(self.port)
 
     def ensure_running(self, headless=False):
         if self.is_running():
@@ -142,8 +271,6 @@ class BrowserManager:
             self.proc = None
 
 
-# pick_m3u8 est importé de lm_link_utils (sélection du meilleur flux m3u8).
-
 def scan_page(page):
     """Audite une page déjà ouverte : page principale + toutes ses iframes.
 
@@ -188,15 +315,60 @@ def scan_page(page):
     return m3u8, playing, title
 
 
+def page_state(page):
+    """Renvoie l'état de la page : options de lecteur, vidéos, flux, titre."""
+    try:
+        state = page.evaluate(PAGE_STATE_JS) or {}
+    except Exception:
+        state = {}
+    options = [
+        {
+            "url": ("https:" + o["url"]) if o.get("url", "").startswith("//") else o.get("url", ""),
+            "label": o.get("label", ""),
+        }
+        for o in state.get("options", []) if o.get("url")
+    ]
+    return {
+        "options": options,
+        "videos": int(state.get("videos") or 0),
+        "streams": list(state.get("streams") or []),
+        "title": (state.get("title") or "").strip(),
+    }
+
+
+def find_player_option(page):
+    """Renvoie (url, libellé) du lecteur à ouvrir, sinon (None, '').
+
+    Les fiches films récentes ont des boutons `data-url` pointant vers
+    l'embed (Vidzy, Uqload…). On privilégie la version TRUEFRENCH quand elle
+    existe, sinon la première option proposée.
+    """
+    options = page_state(page)["options"]
+    if not options:
+        return None, ""
+    for opt in options:
+        if "truefrench" in opt["label"].lower() and opt["url"].startswith("http"):
+            return opt["url"], opt["label"]
+    for opt in options:
+        if opt["url"].startswith("http"):
+            return opt["url"], opt["label"]
+    return None, ""
+
+
 class HlsDownload:
     """Téléchargement d'un flux m3u8 via yt-dlp en sous-processus (pause/reprise)."""
 
-    def __init__(self, stream_url, title, referer, out_dir=DOWNLOADS_DIR, ffmpeg=None):
+    def __init__(self, stream_url, title, referer, out_dir=DOWNLOADS_DIR,
+                 ffmpeg=None, mode="video", quality="Meilleure disponible",
+                 audio_bitrate="192k"):
         self.stream_url = stream_url
         self.title = title
         self.referer = referer
         self.out_dir = out_dir
         self.ffmpeg = ffmpeg
+        self.mode = normalize_mode(mode)
+        self.quality = quality
+        self.audio_bitrate = audio_bitrate
         self.proc = None
         self.paused = False
         self.finished = False
@@ -205,12 +377,9 @@ class HlsDownload:
         self._lines = collections.deque()
         self._reader_thread = None
         self._run = True
-        self.filename_base = self._safe_name(mk_se_title(title))
-        self.out_file = self.filename_base + ".mp4"
-
-    @staticmethod
-    def _safe_name(name):
-        return safe_name(name)
+        self.filename_base = safe_name(mk_se_title(title))
+        self.ext = "mp3" if self.mode == "audio" else "mp4"
+        self.out_file = self.filename_base + "." + self.ext
 
     def _reader(self):
         try:
@@ -238,11 +407,16 @@ class HlsDownload:
                 "%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s|"
                 "%(progress._downloaded_bytes_str)s|%(progress._total_bytes_estimate_str)s",
                 "-o", os.path.join(self.out_dir, self.filename_base + ".%(ext)s"),
-                "--merge-output-format", "mp4",
+                "-f", ytdlp_format(self.mode, self.quality),
                 "--no-playlist", "--continue",
                 "--retries", "5", "--fragment-retries", "5", "--socket-timeout", "30",
-                "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "--user-agent", USER_AGENT,
             ]
+            if self.mode == "audio":
+                cmd += ["--extract-audio", "--audio-format", "mp3",
+                        "--audio-quality", audio_quality(self.audio_bitrate)]
+            else:
+                cmd += ["--merge-output-format", "mp4"]
             if self.referer:
                 cmd += ["--referer", self.referer]
             if self.ffmpeg:
@@ -286,7 +460,7 @@ class HlsDownload:
             except Exception:
                 pass
 
-    def read_lines(self, timeout=0.2):
+    def read_lines(self):
         """Renvoie les lignes de sortie disponibles (non bloquant)."""
         out = []
         try:
@@ -311,7 +485,8 @@ class HlsDownload:
 
     def read_final_title(self):
         # après fin, on devine le fichier réellement produit
-        out = os.path.join(self.out_dir, self.filename_base + ".mp4")
-        if os.path.isfile(out):
-            return os.path.basename(out)
+        for ext in (self.ext, "mp4", "mp3", "m4a", "webm"):
+            out = os.path.join(self.out_dir, self.filename_base + "." + ext)
+            if os.path.isfile(out):
+                return os.path.basename(out)
         return self.out_file

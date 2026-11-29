@@ -1,40 +1,37 @@
-"""Tests du serveur local de l'extension (logique pure).
-
-Ces tests vérifient les fonctions utilitaires sans démarrer le serveur HTTP
-ni effectuer de téléchargement réseau réel.
-"""
+"""Tests du serveur local de l'extension (logique pure, sans HTTP)."""
 
 import os
 import sys
 
-import pytest
-
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), os.pardir))
 
+import local_server  # noqa: E402
 
-class TestLocalServerSafeName:
-    """Vérification de l'assainissement des noms de fichiers."""
 
-    def test_caracteres_invalides_retires(self):
-        from local_server import _safe_name
-        name = _safe_name('film:partie"1"<HD>')
-        for bad in '<>:"/\\|?*':
-            assert bad not in name
+class TestPendingRequests:
+    """Les demandes de l'extension sont transmises à l'application via la file."""
 
-    def test_valeur_vide_retourne_stream(self):
-        from local_server import _safe_name
-        assert _safe_name("") == "stream"
-        assert _safe_name(None) == "stream"
+    def setup_method(self):
+        local_server.drain_pending()
 
-    def test_longueur_limitee(self):
-        from local_server import _safe_name
-        assert len(_safe_name("x" * 500)) <= 120
+    def test_notification_et_consommation(self):
+        local_server._notify("https://french-stream.one/film/x", "m3u8", "https://exemple.fr/")
+        pending = local_server.drain_pending()
+        assert pending == [{
+            "url": "https://french-stream.one/film/x",
+            "kind": "m3u8",
+            "referer": "https://exemple.fr/",
+        }]
+
+    def test_file_videe_apres_consommation(self):
+        local_server._notify("https://exemple.fr/video", "page", "")
+        assert len(local_server.drain_pending()) == 1
+        assert local_server.drain_pending() == []
 
 
 class TestLocalServerPort:
     """Port du serveur local fixe et documenté."""
 
     def test_port_defini(self):
-        from local_server import PORT
-        assert isinstance(PORT, int)
-        assert 1000 < PORT < 65535
+        assert isinstance(local_server.PORT, int)
+        assert 1000 < local_server.PORT < 65535

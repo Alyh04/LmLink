@@ -24,6 +24,9 @@ ENV/
 *.flac
 *.m4a
 *.aac
+*.part
+*.ytdl
+*.rar
 master.mp4
 
 # ---------- Données locales de l'application ----------
@@ -31,6 +34,7 @@ master.mp4
 cookies.txt
 
 # ---------- Outils / cache ----------
+.pytest_cache/
 .idea/
 .vscode/
 *.iml

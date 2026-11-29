@@ -4,16 +4,18 @@ import threading
 import queue
 import os
 import subprocess
-import shutil
 import time
 from urllib.parse import urlparse
 
 import lm_link_utils
-from lm_link_utils import find_ffmpeg, is_streaming_site, is_transient_error
+from lm_link_utils import (
+    QUALITY_CHOICES, USER_AGENT, apply_impersonation, audio_postprocessor,
+    autostart_playback, detect_js_runtime, find_ffmpeg, is_streaming_site,
+    is_transient_error, normalize_mode, ytdlp_base_opts, ytdlp_format,
+)
 
 import browser_view
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DOWNLOADS_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
 
 # Applique la résolution DNS par DoH au démarrage (contournement de bloqueur FAI).
@@ -22,9 +24,8 @@ lm_link_utils.enable_doh(verbose=False)
 
 # ---------- Gestionnaire de téléchargement ----------
 class DownloadItem:
-    def __init__(self, url, app):
+    def __init__(self, url):
         self.url = url
-        self.app = app
         self.status = "En attente"
         self.progress = 0.0
         self.total = 0
@@ -33,23 +34,25 @@ class DownloadItem:
         self.eta = ""
         self.title = url
         self.out_file = ""
-        self.downloader = None
-        self.thread = None
         self.stream_paused = False
         self.hls = None
         self.referer = ""
+        self.mode = "video"
+        self.quality = "Meilleure disponible"
+        self.audio_bitrate = "192k"
 
 
 class DownloaderApp:
     def __init__(self, root):
         self.root = root
-        root.title("Téléchargeur Universel")
+        root.title("LmLink ")
         root.geometry("860x600")
         root.minsize(700, 450)
 
         self.items = []
         self.queue = queue.Queue()
-        self.active = {}
+        self._shutting_down = False
+        self._worker_threads = []
 
         import dl_engine
         self.browser_mgr = dl_engine.BrowserManager()
@@ -98,9 +101,9 @@ class DownloaderApp:
         self.viewer.frame.pack(fill="both", expand=True)
 
         # Détection de flux -> téléchargement (thread sûr via la file).
-        def on_stream(m3u8, title):
+        def on_stream(m3u8, title, referer=None):
             if m3u8:
-                self.queue.put(("viewer_stream", (m3u8, title or "")))
+                self.queue.put(("viewer_stream", (m3u8, title or "", referer or "")))
 
         self.viewer.set_stream_callback(on_stream)
         self.viewer.start()
@@ -121,6 +124,35 @@ class DownloaderApp:
 
         self.add_btn = ttk.Button(top, text="Télécharger", command=self.add_download)
         self.add_btn.pack(side="left")
+
+        # Mode, qualité et débit audio (appliqués à chaque nouveau téléchargement)
+        opt = ttk.Frame(self.dl_tab)
+        opt.pack(fill="x", pady=(4, 2))
+
+        ttk.Label(opt, text="Mode :").pack(side="left")
+        self.mode_var = tk.StringVar(value="Vidéo (MP4)")
+        self.mode_combo = ttk.Combobox(
+            opt, textvariable=self.mode_var, state="readonly", width=16,
+            values=["Vidéo (MP4)", "Audio MP3"], exportselection=False)
+        self.mode_combo.current(0)
+        self.mode_combo.pack(side="left", padx=(3, 10))
+        self.mode_combo.bind("<<ComboboxSelected>>", lambda e: self._on_mode_change())
+
+        ttk.Label(opt, text="Qualité vidéo :").pack(side="left")
+        self.quality_var = tk.StringVar(value=QUALITY_CHOICES[0])
+        self.quality_combo = ttk.Combobox(
+            opt, textvariable=self.quality_var, width=20,
+            values=list(QUALITY_CHOICES), exportselection=False)
+        self.quality_combo.current(0)
+        self.quality_combo.pack(side="left", padx=(3, 10))
+
+        ttk.Label(opt, text="Débit MP3 :").pack(side="left")
+        self.dl_bitrate_var = tk.StringVar(value="192k")
+        self.dl_bitrate_combo = ttk.Combobox(
+            opt, textvariable=self.dl_bitrate_var, state="readonly", width=8,
+            values=["128k", "192k", "256k", "320k"], exportselection=False)
+        self.dl_bitrate_combo.current(1)
+        self.dl_bitrate_combo.pack(side="left", padx=(3, 0))
 
         # Output folder display
         fo = ttk.Frame(self.dl_tab)
@@ -171,6 +203,15 @@ class DownloaderApp:
         # log area
         self.log_box = scrolledtext.ScrolledText(self.dl_tab, height=8, state="disabled")
         self.log_box.pack(fill="both", expand=True, pady=(0, 5))
+        self._on_mode_change()
+
+    def _on_mode_change(self):
+        """Active/désactive les réglages selon le mode vidéo ou audio."""
+        audio = normalize_mode(self.mode_var.get()) == "audio"
+        # La qualité reste saisissable (state="normal") pour accepter une
+        # résolution non listée, par exemple 1440p si le flux la propose.
+        self.quality_combo.configure(state="disabled" if audio else "normal")
+        self.dl_bitrate_combo.configure(state="readonly" if audio else "disabled")
 
     def _build_convert_tab(self):
         self.cv_tab = ttk.Frame(self.notebook, padding=10)
@@ -196,7 +237,7 @@ class DownloaderApp:
         self.bitrate.grid(row=2, column=1, sticky="w", padx=6)
 
         # Convert button
-        ttk.Button(self.cv_tab, text="Convertir en MP3", command=self.start_convert).grid(row=2, column=2, sticky="e")
+        ttk.Button(self.cv_tab, text="Convertir en MP3", command=self.choose_file).grid(row=2, column=2, sticky="e")
 
         # Conversion progress
         ttk.Label(self.cv_tab, text="Progression :").grid(row=3, column=0, sticky="w", pady=(10, 2))
@@ -232,6 +273,8 @@ class DownloaderApp:
             title="Choisir un fichier vidéo",
             filetypes=[("Fichiers vidéo", "*.mp4;*.mkv;*.avi;*.mov;*.webm;*.flv;*.m4v"), ("Tous les fichiers", "*.*")],
             initialdir=DOWNLOADS_DIR,
+        )
+        self.file_var.set(path if path else "Aucun fichier sélectionné")
         src = self.file_var.get()
         if src == "Aucun fichier sélectionné" or not os.path.isfile(src):
             messagebox.showwarning("Fichier manquant", "Veuillez choisir un fichier vidéo à convertir.")
@@ -241,7 +284,7 @@ class DownloaderApp:
     def _do_convert(self, src):
         ffmpeg = find_ffmpeg()
         if not ffmpeg:
-            self.conv_log("ffmpeg introuvable.")
+            self.log("ffmpeg introuvable.")
             self.cv_status_var.set("Erreur : ffmpeg introuvable")
             return
 
@@ -303,9 +346,6 @@ class DownloaderApp:
             return secs
         except Exception:
             return None
-
-    def conv_log(self, msg):
-        self.log(msg)
 
     # ---------- détection de clé ----------
     NOTE_NAMES = ["Do", "Do#", "Ré", "Ré#", "Mi", "Fa", "Fa#", "Sol", "Sol#", "La", "La#", "Si"]
@@ -522,18 +562,25 @@ class DownloaderApp:
         self.log_box.configure(state="disabled")
 
     # ---------- actions ----------
+    def _apply_current_options(self, item):
+        """Copie les réglages de l'onglet Téléchargement dans l'élément."""
+        item.mode = normalize_mode(self.mode_var.get())
+        item.quality = self.quality_var.get()
+        item.audio_bitrate = self.dl_bitrate_var.get()
+
     def add_download(self):
         url = self.url_var.get().strip()
         if not url:
             messagebox.showwarning("Aucune URL", "Veuillez entrer une URL.")
             return
-        item = DownloadItem(url, self)
+        item = DownloadItem(url)
+        self._apply_current_options(item)
         self.items.append(item)
         item.title = os.path.basename(urlparse(url).path) or url[:50]
         self._record(item)
         item.status = "Démarrage..."
         self._refresh_row(item)
-        self.log(f"Ajouté : {url[:70]}")
+        self.log(f"Ajouté : {url[:70]} ({item.mode}, {item.quality})")
         self.url_var.set("")
 
         threading.Thread(target=self._run, args=(item,), daemon=True).start()
@@ -548,7 +595,8 @@ class DownloaderApp:
         url = (url or "").strip()
         if not url:
             return
-        item = DownloadItem(url, self)
+        item = DownloadItem(url)
+        self._apply_current_options(item)
         item.referer = referer or ""
         self.items.append(item)
         item.title = os.path.basename(urlparse(url).path) or url[:50]
@@ -574,7 +622,6 @@ class DownloaderApp:
 
     def _run_ytdlp(self, item):
         import yt_dlp
-        from yt_dlp.networking.impersonate import ImpersonateTarget
 
         ffmpeg = find_ffmpeg()
 
@@ -584,29 +631,22 @@ class DownloaderApp:
             elif d["status"] == "finished":
                 self.queue.put(("log", item, "Téléchargement terminé."))
 
-        opts = {
-            "outtmpl": os.path.join(DOWNLOADS_DIR, "%(title)s.%(ext)s"),
-            "merge_output_format": "mp4",
-            "noplaylist": True,
-            "impersonate": ImpersonateTarget.from_str("chrome"),
-            "http_headers": {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                "Referer": item.referer or "https://www.google.com/",
-            },
-            "progress_hooks": [hook],
-            "socket_timeout": 30,
-            "retries": 3,
-            "quiet": True,
-            "no_warnings": True,
-        }
-        if ffmpeg:
-            opts["ffmpeg_location"] = ffmpeg
-
-        if "youtube.com" in item.url or "youtu.be" in item.url:
-            for exe in [r"C:\Users\Adminko\.deno\bin\deno.exe", shutil.which("deno"), shutil.which("node")]:
-                if exe:
-                    opts["js_runtimes"] = {exe: {}}
-                    break
+        opts = ytdlp_base_opts(
+            out_dir=DOWNLOADS_DIR, referer=item.referer,
+            ffmpeg=ffmpeg, retries=3, quiet=True, no_warnings=True,
+        )
+        mode = normalize_mode(getattr(item, "mode", "video"))
+        quality = getattr(item, "quality", "Meilleure disponible")
+        bitrate = getattr(item, "audio_bitrate", "192k")
+        opts["format"] = ytdlp_format(mode, quality)
+        if mode == "audio":
+            opts["postprocessors"] = [audio_postprocessor(bitrate)]
+            opts.pop("merge_output_format", None)
+        opts["progress_hooks"] = [hook]
+        apply_impersonation(opts)
+        runtime = detect_js_runtime(item.url)
+        if runtime:
+            opts["js_runtimes"] = {runtime: {}}
 
         self._set_status(item, "Résolution...")
         max_transient_tries = 4
@@ -629,8 +669,9 @@ class DownloaderApp:
             self._set_status(item, "Téléchargement")
             ydl.process_info(info)
             self._set_status(item, "Terminé")
-            self.queue.put(("done", item, f"{info.get('title')}.{info.get('ext')}"))
-            self.queue.put(("log", item, f"Terminé : {info.get('title')}.{info.get('ext')}"))
+            ext = "mp3" if mode == "audio" else (info.get("ext") or "mp4")
+            self.queue.put(("done", item, f"{info.get('title')}.{ext}"))
+            self.queue.put(("log", item, f"Terminé : {info.get('title')}.{ext}"))
 
     def _run_streaming(self, item):
         import dl_engine
@@ -687,7 +728,6 @@ class DownloaderApp:
                 pass
 
     def _open_in_persistent_browser(self, item, dl_engine, ffmpeg):
-        import asyncio
         from playwright.sync_api import sync_playwright
 
         self._set_status(item, "Ouverture navigateur...")
@@ -718,7 +758,7 @@ class DownloaderApp:
                 with sync_playwright() as p:
                     browser = p.chromium.connect_over_cdp(f"http://127.0.0.1:{dl_engine.DEBUG_PORT}")
                     ctx = browser.contexts[0] if browser.contexts else browser.new_context(
-                        user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                        user_agent=USER_AGENT,
                         locale="fr-FR", viewport={"width": 1280, "height": 800})
                     page = ctx.new_page()
                     sent = set()
@@ -728,13 +768,14 @@ class DownloaderApp:
                             u = resp.url
                         except Exception:
                             return
-                        if ".m3u8" in u and ("master" in u or "chunk" in u or "index" in u) and u not in sent:
-                            sent.add(u)
-                            try:
-                                _, _, t = dl_engine.scan_page(page)
-                            except Exception:
-                                t = ""
-                            got_stream(u, t or item.title, item.url)
+                        if ".m3u8" not in u.lower() or u in sent:
+                            return
+                        sent.add(u)
+                        try:
+                            stream, _, t = dl_engine.scan_page(page)
+                        except Exception:
+                            stream, t = u, ""
+                        got_stream(stream or u, t or item.title, page.url)
 
                     page.on("response", on_resp)
                     try:
@@ -742,112 +783,123 @@ class DownloaderApp:
                     except Exception:
                         pass
 
+                    # Anciens liens `/123456-slug` : le site renvoie désormais
+                    # la page d'accueil. On retrouve le `?newsid=` courant.
+                    if dl_engine.legacy_film_queries(item.url):
+                        def resolve_log(msg):
+                            self.queue.put(("log", item, str(msg)))
+
+                        resolved = dl_engine.resolve_legacy_url(page, item.url, log=resolve_log)
+                        if resolved != item.url:
+                            item.url = resolved
+                            self.queue.put((
+                                "log", item,
+                                "Ancien lien résolu — ouverture de la fiche actuelle.",
+                            ))
+                            try:
+                                page.goto(resolved, wait_until="load", timeout=60000)
+                            except Exception:
+                                pass
+
+                    # Les fiches récentes cachent le lecteur derrière des boutons
+                    # `data-url` : on ouvre la version TRUEFRENCH automatiquement.
+                    self._set_status(item, "Recherche du lecteur...")
+                    has_player = False
+                    deadline = time.time() + 10
+                    while time.time() < deadline and not sent:
+                        state = dl_engine.page_state(page)
+                        if state["streams"] or state["videos"]:
+                            has_player = True
+                            break
+                        player, label = dl_engine.find_player_option(page)
+                        if player:
+                            has_player = True
+                            self.queue.put((
+                                "log", item,
+                                f"Lecteur détecté ({label or 'vidéo'}) — ouverture automatique...",
+                            ))
+                            try:
+                                page.goto(player, wait_until="domcontentloaded", timeout=60000)
+                            except Exception as e:
+                                self.queue.put(("log", item, f"Ouverture du lecteur impossible : {e}"))
+                            break
+                        time.sleep(1)
+
+                    if not has_player and not sent:
+                        self.queue.put((
+                            "log", item,
+                            "Aucun lecteur vidéo trouvé sur cette page. "
+                            "Le lien est peut-être obsolète ou la page a changé de format.",
+                        ))
+                        self._set_status(item, "Erreur")
+                        return
+
                     # Lancement automatique de la lecture sans action de l'utilisateur.
                     self._set_status(item, "Démarrage automatique de la lecture...")
                     self.queue.put(("log", item, "Tentative de démarrage automatique de la lecture (aucun clic requis)..."))
 
-                    # Boucle d'autoplay : le player peut mettre quelques secondes à se charger.
                     auto_started = False
-                    for attempt in range(12):
-                        if self._autostart_playback(page):
+                    for _attempt in range(12):
+                        if autostart_playback(page):
                             auto_started = True
-                        # Si un flux est déjà détecté, inutile de continuer.
                         try:
-                            m3u8_now, _, _ = dl_engine.scan_page(page)
+                            m3u8_now, _, title_now = dl_engine.scan_page(page)
                             if m3u8_now and m3u8_now not in sent:
                                 sent.add(m3u8_now)
-                                _, _, t_now = dl_engine.scan_page(page)
-                                got_stream(m3u8_now, t_now or item.title, item.url)
+                                got_stream(m3u8_now, title_now or item.title, page.url)
                                 auto_started = True
                                 break
                         except Exception:
                             pass
-                        # Le listener réseau peut déjà avoir intercepté le flux.
-                        if any(u in sent for u in sent):
+                        if sent:
                             break
                         time.sleep(1.5)
 
-                    if not auto_started:
-                        self._set_status(item, "Lecture lancée si disponible")
-                    else:
-                        self._set_status(item, "Lecture démarrée")
-                    self.queue.put(("log", item, "Lecture lancée automatiquement — attente du flux vidéo..."))
-                    # Surveiller en continu jusqu'à détection du flux (navigateur reste ouvert)
+                    if sent:
+                        return
+                    self._set_status(item, "Lecture lancée si disponible" if not auto_started
+                                     else "Lecture démarrée")
+                    self.queue.put(("log", item, "Lecture lancée — attente du flux vidéo..."))
                     self._wait_for_stream(item, page, got_stream, sent)
             except Exception as e:
                 self._set_status(item, "En attente de flux")
                 self.queue.put(("log", item, f"Streaming: {e}"))
 
-        threading.Thread(target=worker, daemon=True).start()
+        thread = threading.Thread(target=worker, daemon=True)
+        self._worker_threads.append(thread)
+        thread.start()
 
-    def _autostart_playback(self, page):
-        """Force la lecture de la vidéo (sans intervention utilisateur).
-
-        - Mute + autoplay + playsinline sur toutes les vidéos (page + iframes
-          de même origine) ;
-        - clique sur les boutons lecteur pertinents ;
-        - retourne True si au moins une vidéo est en cours de lecture.
-        """
-        try:
-            res = page.evaluate("""() => {
-              const tryPlay = (doc) => {
-                let started = false;
-                const vids = doc.querySelectorAll ? doc.querySelectorAll('video') : [];
-                for (const v of vids) {
-                  try {
-                    v.muted = true;
-                    v.controls = true;
-                    v.autoplay = true;
-                    v.setAttribute('playsinline', '');
-                    v.setAttribute('webkit-playsinline', '');
-                    const pr = v.play();
-                    if (pr && pr.catch) pr.catch(()=>{});
-                    if (!v.paused && !v.ended) started = true;
-                  } catch (e) {}
-                }
-                // boutons play / lecture
-                const btns = doc.querySelectorAll ? doc.querySelectorAll('button') : [];
-                for (const b of btns) {
-                  const t = ((b.innerText||'') + ' ' + (b.ariaLabel||'')).toLowerCase();
-                  if (t.includes('play') || t.trim() === '▶' || t.includes('lecture')) {
-                    try { b.click(); } catch(e){}
-                  }
-                }
-                return started;
-              };
-              let ok = tryPlay(document);
-              // traverser les iframes de même origine
-              const frames = document.querySelectorAll('iframe');
-              for (const f of frames) {
-                try {
-                  if (f.contentDocument) ok = tryPlay(f.contentDocument) || ok;
-                } catch (e) {}
-              }
-              return ok;
-            }""")
-            return bool(res)
-        except Exception:
-            return False
-
-    def _wait_for_stream(self, item, page, got_stream, sent, timeout=60 * 60 * 24):
+    def _wait_for_stream(self, item, page, got_stream, sent, timeout=180):
         import dl_engine
         start = time.time()
-        while time.time() - start < timeout:
+        while time.time() - start < timeout and not self._shutting_down:
             try:
                 m3u8, _, title = dl_engine.scan_page(page)
             except Exception:
                 m3u8, _, title = None, False, ""
             if m3u8 and m3u8 not in sent:
                 sent.add(m3u8)
-                got_stream(m3u8, title or item.title, item.url)
+                got_stream(m3u8, title or item.title, page.url)
                 return
             time.sleep(2)
+        self.queue.put(("log", item, f"Aucun flux détecté après {timeout} s (lecteur bloqué ou flux indisponible)."))
+        self._set_status(item, "Erreur")
 
     def _start_hls(self, item, stream, title, referer, ffmpeg):
         import dl_engine
         self._set_status(item, "Flux détecté")
         self.queue.put(("log", item, f"Titre détecté : {title}"))
-        hls = dl_engine.HlsDownload(stream, title, referer, DOWNLOADS_DIR, ffmpeg)
+        mode = normalize_mode(getattr(item, "mode", "video"))
+        self.queue.put(("log", item, (
+            "Mode : {0} | Qualité : {1}".format(
+                "Audio MP3" if mode == "audio" else "Vidéo",
+                getattr(item, "quality", "Meilleure disponible")))))
+        hls = dl_engine.HlsDownload(
+            stream, title, referer, DOWNLOADS_DIR, ffmpeg,
+            mode=getattr(item, "mode", "video"),
+            quality=getattr(item, "quality", "Meilleure disponible"),
+            audio_bitrate=getattr(item, "audio_bitrate", "192k"),
+        )
         item.hls = hls
         hls.start()
         # surveiller la progression dans un thread séparé
@@ -924,10 +976,20 @@ class DownloaderApp:
         messagebox.showinfo("Pause", "Aucun téléchargement de flux (m3u8) sélectionné.")
 
     def _on_close(self):
+        self._shutting_down = True
+        # Arrêter d'abord le viewer : son thread Playwright doit libérer le
+        # driver Node avant la fermeture du navigateur CDP (sinon EPIPE).
+        try:
+            self.viewer.stop()
+        except Exception:
+            pass
         try:
             self.browser_mgr.shutdown()
         except Exception:
             pass
+        for thread in list(self._worker_threads):
+            if thread.is_alive():
+                thread.join(timeout=2)
         try:
             import local_server
             local_server.stop_server()
@@ -983,9 +1045,17 @@ class DownloaderApp:
                 if kind == "viewer_log":
                     self.log("[Navigation] " + str(msg[1]))
                     continue
+                if kind == "viewer_error":
+                    self.log("[Navigation] " + str(msg[1]))
+                    item = getattr(self, "_viewer_item", None)
+                    if item is not None:
+                        self._set_status(item, "Erreur")
+                        self._refresh_row(item)
+                        self._viewer_item = None
+                    continue
                 if kind == "viewer_stream":
-                    stream, title = msg[1]
-                    self._handle_viewer_stream(stream, title)
+                    stream, title, referer = msg[1]
+                    self._handle_viewer_stream(stream, title, referer)
                     continue
 
                 item = msg[1]
@@ -1009,10 +1079,6 @@ class DownloaderApp:
                     item.eta = eta
                 elif kind == "speed":
                     item.speed = val
-                elif kind == "stream2":
-                    pass
-                elif kind == "hls_start":
-                    pass
                 elif kind == "stream":
                     if isinstance(val, tuple):
                         stream, title, referer = val
@@ -1036,25 +1102,21 @@ class DownloaderApp:
         except Exception:
             pass
 
-    def _handle_viewer_stream(self, stream, title):
+    def _handle_viewer_stream(self, stream, title, referer=""):
         if hasattr(self, "_viewer_item") and self._viewer_item is not None:
             item = self._viewer_item
             item.title = title or item.title
             self.queue.put(("log", item, f"Flux détecté (Navigation) : {item.title}"))
-            self._start_hls(item, stream, item.title, item.url, find_ffmpeg())
+            # Le referer doit être la page de l'embed (Vidzy…), pas l'ancienne
+            # URL de la fiche, sinon le serveur HLS peut refuser le flux.
+            self._start_hls(item, stream, item.title, referer or item.url, find_ffmpeg())
             self._viewer_item = None
 
     def _refresh_row(self, item):
         if not self.tree.exists(id(item)):
             self._record(item)
         size = self._fmt_size(item.total) if item.total else ""
-        speed = item.speed
-        if speed and isinstance(speed, str):
-            pass
-        elif speed:
-            speed = self._fmt_speed(speed)
-        else:
-            speed = ""
+        speed = self._fmt_speed(item.speed) if item.speed and not isinstance(item.speed, str) else ""
         prog = f"{item.progress:.1f}%" if item.progress else ""
         eta = item.eta if isinstance(item.eta, str) else ""
         self.tree.item(id(item), values=(
@@ -1073,10 +1135,6 @@ class DownloaderApp:
                             f"{len([i for i in self.items if i.status == 'Terminé'])} terminés")
 
     # ---------- remove / clear ----------
-    def _selected_items(self):
-        sel = self.tree.selection()
-        return [i for i in self.items if str(id(i)) in sel or (hasattr(i, 'title') and sel)]
-
     def remove_selected(self):
         sel = self.tree.selection()
         keep = []

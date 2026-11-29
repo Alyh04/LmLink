@@ -48,30 +48,6 @@ class TestParseProgressLine:
 
 
 # ---------------------------------------------------------------------------
-# dl_engine — HlsDownload._safe_name (méthode statique)
-# ---------------------------------------------------------------------------
-class TestSafeName:
-    """Vérification de l'assainissement des noms de fichiers."""
-
-    def test_caracteres_invalides_retires(self):
-        from dl_engine import HlsDownload
-        name = HlsDownload._safe_name('film:partie"1"<HD>')
-        # Aucun des caractères interdits sous Windows ne doit subsister.
-        for bad in '<>:"/\\|?*':
-            assert bad not in name
-
-    def test_valeur_vide_retourne_stream(self):
-        from dl_engine import HlsDownload
-        assert HlsDownload._safe_name("") == "stream"
-        assert HlsDownload._safe_name(None) == "stream"
-
-    def test_longueur_limitee(self):
-        from dl_engine import HlsDownload
-        long_name = "x" * 500
-        assert len(HlsDownload._safe_name(long_name)) <= 120
-
-
-# ---------------------------------------------------------------------------
 # downloader — clean_url
 # ---------------------------------------------------------------------------
 class TestCleanUrl:
@@ -115,6 +91,152 @@ class TestFindFfmpeg:
         from app import find_ffmpeg
         result = find_ffmpeg()
         assert result is None or isinstance(result, str)
+
+
+# ---------------------------------------------------------------------------
+# dl_engine — détection du lecteur sur une fiche film
+# ---------------------------------------------------------------------------
+class TestFindPlayerOption:
+    """La fiche film propose des boutons `data-url` vers l'embed vidéo."""
+
+    @staticmethod
+    def _page(state):
+        class FakePage:
+            def evaluate(self, js):
+                return state if "data-url" in js else None
+        return FakePage()
+
+    def test_page_sans_lecteur(self):
+        from dl_engine import find_player_option, page_state
+        page = self._page({"options": [], "videos": 0, "streams": [], "title": "Accueil"})
+        assert page_state(page)["videos"] == 0
+        assert find_player_option(page) == (None, "")
+
+    def test_choisit_truefrench(self):
+        from dl_engine import find_player_option
+        page = self._page({
+            "options": [
+                {"url": "https://vidzy.org/embed-french.html", "label": "Télécharger en FRENCH"},
+                {"url": "https://vidzy.org/embed-true.html", "label": "Télécharger en TRUEFRENCH"},
+            ],
+            "videos": 0, "streams": [], "title": "Film",
+        })
+        url, label = find_player_option(page)
+        assert url == "https://vidzy.org/embed-true.html"
+        assert "TRUEFRENCH" in label
+
+    def test_url_relative_au_protocole(self):
+        from dl_engine import page_state
+        page = self._page({"options": [{"url": "//vidzy.org/embed-x.html", "label": "VF"}],
+                           "videos": 0, "streams": [], "title": "Film"})
+        assert page_state(page)["options"][0]["url"] == "https://vidzy.org/embed-x.html"
+
+
+# ---------------------------------------------------------------------------
+# dl_engine — résolution des anciens liens `/123456-slug`
+# ---------------------------------------------------------------------------
+class TestResolveLegacyUrl:
+    """Un vieux lien renvoyant l'accueil doit être résolu vers le newsid actuel."""
+
+    OLD = "https://french-stream.net/168658-wedding-nightmare-film-streaming-comp"
+    NEW = "https://french-stream.net/index.php?newsid=15126436"
+
+    def test_requete_depuis_ancien_slug(self):
+        from dl_engine import legacy_film_queries
+        assert legacy_film_queries(self.OLD) == [
+            "wedding nightmare",
+            "wedding nightmare film streaming comp",
+        ]
+
+    def test_url_deja_actuelle_non_concernee(self):
+        from dl_engine import legacy_film_queries
+        assert legacy_film_queries(self.NEW) == []
+        assert legacy_film_queries("https://example.com/123-un-film") == []
+
+    def test_resolution_vers_nouveau_lien(self):
+        from dl_engine import SEARCH_RESULTS_JS, resolve_legacy_url
+
+        class FakePage:
+            def __init__(self):
+                self.goto_urls = []
+
+            def goto(self, url, **kwargs):
+                self.goto_urls.append(url)
+
+            def evaluate(self, js, tokens):
+                assert js == SEARCH_RESULTS_JS
+                assert "wedding" in tokens
+                return [{
+                    "url": TestResolveLegacyUrl.NEW,
+                    "title": "Wedding Nightmare : Deuxième Partie",
+                    "score": 2,
+                }]
+
+        logs = []
+        page = FakePage()
+        assert resolve_legacy_url(page, self.OLD, log=logs.append) == self.NEW
+        assert any("do=search" in u for u in page.goto_urls)
+        assert any("Nouveau lien trouvé" in m for m in logs)
+
+    def test_aucun_resultat_garde_url_originale(self):
+        from dl_engine import resolve_legacy_url
+
+        class FakePage:
+            def goto(self, url, **kwargs):
+                pass
+
+            def evaluate(self, js, tokens):
+                return []
+
+        assert resolve_legacy_url(FakePage(), self.OLD) == self.OLD
+
+
+# ---------------------------------------------------------------------------
+# dl_engine — options de téléchargement HLS (vidéo / MP3)
+# ---------------------------------------------------------------------------
+class TestHlsDownloadOptions:
+    """La commande yt-dlp doit refléter le mode et la qualité choisis."""
+
+    @staticmethod
+    def _commande(hls):
+        import io
+        from unittest.mock import Mock, patch
+
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.stdout = io.StringIO("")
+        with patch("dl_engine.subprocess.Popen", return_value=proc) as popen:
+            hls.start()
+            hls._run = False
+        return popen.call_args[0][0]
+
+    def test_qualite_video_240p(self):
+        import dl_engine
+
+        hls = dl_engine.HlsDownload(
+            "https://exemple/master.m3u8", "Film", "https://referer",
+            out_dir="D", mode="video", quality="240p",
+        )
+        cmd = self._commande(hls)
+        assert "height<=240" in cmd[cmd.index("-f") + 1]
+        assert "--merge-output-format" in cmd
+        assert "--extract-audio" not in cmd
+        assert hls.out_file.endswith(".mp4")
+
+    def test_mode_audio_mp3(self):
+        import dl_engine
+
+        hls = dl_engine.HlsDownload(
+            "https://exemple/master.m3u8", "Film", "https://referer",
+            out_dir="D", mode="Audio MP3", quality="1080p",
+            audio_bitrate="320k",
+        )
+        cmd = self._commande(hls)
+        assert cmd[cmd.index("-f") + 1] == "bestaudio/best"
+        assert "--extract-audio" in cmd
+        assert cmd[cmd.index("--audio-quality") + 1] == "320K"
+        assert "--merge-output-format" not in cmd
+        assert hls.out_file.endswith(".mp3")
 
 
 # ---------------------------------------------------------------------------

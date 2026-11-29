@@ -3,7 +3,7 @@ import sys
 import os
 from urllib.parse import urlparse
 
-from lm_link_utils import find_ffmpeg
+from lm_link_utils import USER_AGENT, find_ffmpeg, ytdlp_base_opts
 
 OUT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -25,7 +25,7 @@ async def main():
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=False)
         context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            user_agent=USER_AGENT,
             locale="fr-FR",
             viewport={"width": 1280, "height": 800},
         )
@@ -89,21 +89,15 @@ def download_stream(url):
     title = title[:60] or "stream"
 
     ffmpeg = find_ffmpeg()
-    opts = {
+    opts = ytdlp_base_opts(
+        referer="https://french-stream.one/", ffmpeg=ffmpeg,
+        retries=5, fragment_retries=5,
+    )
+    opts.update({
         "outtmpl": os.path.join(OUT_DIR, f"{title}.%(ext)s"),
-        "merge_output_format": "mp4",
-        "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            "Referer": "https://french-stream.one/",
-        },
-        "retries": 5,
-        "fragment_retries": 5,
-        "noplaylist": True,
         "continuedl": True,
-    }
-    if ffmpeg:
-        opts["ffmpeg_location"] = ffmpeg
-    else:
+    })
+    if not ffmpeg:
         opts["downloader"] = "ffmpeg"
 
     try:

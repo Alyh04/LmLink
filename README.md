@@ -44,7 +44,7 @@ Internet grâce à une résolution DNS alternative par **DoH** (DNS over HTTPS).
 
 | Module | Fonctionnalités |
 |--------|----------------|
-| **Téléchargement** | Téléchargement multi-plateformes (yt-dlp), flux HLS des sites de streaming, téléchargements multiples simultanés, progression en temps réel, vitesse, temps restant, pause/reprise des flux, gestion de la liste (supprimer, effacer les terminés) |
+| **Téléchargement** | Téléchargement multi-plateformes (yt-dlp), flux HLS des sites de streaming, résolution automatique des anciens liens French Stream `/123456-slug` vers le `?newsid=` actuel, choix **Vidéo (MP4)** ou **Audio MP3** avec qualité vidéo libre (240p, 1080p, 1440p…) et débit MP3 (128–320k), téléchargements multiples simultanés, progression en temps réel, vitesse, temps restant, pause/reprise des flux, gestion de la liste (supprimer, effacer les terminés) |
 | **Conversion** | Conversion de tout fichier vidéo en MP3 (ffmpeg), choix du débit (128k–320k), suivi de progression par fichier |
 | **Clé d'une chanson** | Détection de la tonalité majeure/mineure, affichage du BPM, visualisation du chromagramme, % de confiance |
 | **Navigation (intégrée)** | Navigateur de test **intégré dans l'application** (quatrième onglet) : le Chromium persistant tourne en arrière-plan mais son affichage est rendu dans un panneau Tkinter via le protocole CDP — plus de fenêtre externe ni de nouvel onglet. Saisie d'URL, retour/avant/actualiser et interaction souris/clavier retransmise au navigateur. |
@@ -317,10 +317,10 @@ pip install -r requirements-dev.txt
 pytest -v
 
 # Lancer le linter
-flake8 app.py dl_engine.py downloader.py stream_dl.py
+flake8 app.py browser_view.py cli.py dl_engine.py downloader.py stream_dl.py local_server.py lm_link_utils.py
 ```
 
-Résultat actuel : **38 tests, tous verts** · **flake8 : 0 erreur**.
+Résultat actuel : **55 tests, tous verts** · **flake8 : 0 erreur**.
 
 ---
 

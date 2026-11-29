@@ -51,7 +51,7 @@ jobs:
       # 5) Vérification de la compilation (détection d'erreurs de syntaxe)
       - name: Vérification de compilation (py_compile)
         run: |
-          python -m py_compile app.py dl_engine.py downloader.py stream_dl.py local_server.py lm_link_utils.py
+          python -m py_compile app.py browser_view.py cli.py dl_engine.py downloader.py stream_dl.py local_server.py lm_link_utils.py
           python -c "import ast,glob; [ast.parse(open(f).read()) for f in glob.glob('*.py')]"
 
       # 6) Lint automatique (respect des bonnes pratiques PEP8)
@@ -59,7 +59,7 @@ jobs:
       #    documentées dans le fichier .flake8 à la racine du projet.
       - name: Lint avec flake8
         run: |
-          flake8 app.py dl_engine.py downloader.py stream_dl.py local_server.py lm_link_utils.py \
+          flake8 app.py browser_view.py cli.py dl_engine.py downloader.py stream_dl.py local_server.py lm_link_utils.py \
             --count \
             --show-source \
             --statistics
@@ -101,5 +101,5 @@ jobs:
 
       - name: Compilation du code
         run: |
-          python -m py_compile app.py dl_engine.py downloader.py stream_dl.py local_server.py lm_link_utils.py
+          python -m py_compile app.py browser_view.py cli.py dl_engine.py downloader.py stream_dl.py local_server.py lm_link_utils.py
           python -c "import app, dl_engine, downloader, stream_dl, local_server, lm_link_utils; print('Modules importables : OK')"

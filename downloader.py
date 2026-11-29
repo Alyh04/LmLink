@@ -6,6 +6,10 @@ import asyncio
 import time
 from urllib.parse import urlparse, urlencode, parse_qs, urlunparse
 
+from lm_link_utils import (
+    USER_AGENT, apply_impersonation, detect_js_runtime, ytdlp_base_opts,
+)
+
 import lm_link_utils
 
 
@@ -69,18 +73,12 @@ def find_browser_cookies():
 
 
 def detect_python_runtime(url):
-    if "youtube.com" in url or "youtu.be" in url:
-        for exe in [r"C:\Users\Adminko\.deno\bin\deno.exe",
-                    shutil.which("deno"),
-                    shutil.which("node"),
-                    shutil.which("bun")]:
-            if exe:
-                return exe
-    return None
+    """Compatibilité : délègue au runtime JS partagé (avec Bun en repli)."""
+    return detect_js_runtime(url, include_bun=True)
 
 
 def _is_french_stream(url):
-    return "french-stream" in url or "french-stream.one" in url or "vidzy" in url
+    return "french-stream" in url or "vidzy" in url
 
 
 async def _extract_stream_french_stream(url):
@@ -91,7 +89,7 @@ async def _extract_stream_french_stream(url):
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+            user_agent=USER_AGENT,
             locale="fr-FR",
         )
         page = await context.new_page()
@@ -128,24 +126,13 @@ async def _extract_stream_french_stream(url):
 
 def download_from_platform(url, ffmpeg, browser):
     import yt_dlp
-    from yt_dlp.networking.impersonate import ImpersonateTarget
 
     url = clean_url(url)
-    ydl_opts = {
-        "format": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best",
-        "merge_output_format": "mp4",
-        "outtmpl": "%(title)s.%(ext)s",
-        "noplaylist": True,
-        "impersonate": ImpersonateTarget.from_str("chrome"),
-        "http_headers": {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            "Referer": "https://www.google.com/",
-        },
-        "no_warnings": False,
-        "ignoreerrors": False,
-        "socket_timeout": 30,
-        "retries": 3,
-    }
+    ydl_opts = ytdlp_base_opts(ffmpeg=ffmpeg, retries=3)
+    ydl_opts["format"] = (
+        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
+    )
+    apply_impersonation(ydl_opts)
 
     if browser:
         if browser == "cookies.txt":
@@ -161,9 +148,6 @@ def download_from_platform(url, ffmpeg, browser):
     runtime = detect_python_runtime(url)
     if runtime:
         ydl_opts["js_runtimes"] = {runtime: {}}
-
-    if ffmpeg:
-        ydl_opts["ffmpeg_location"] = ffmpeg
 
     attempts = [ydl_opts]
     if browser:
@@ -234,20 +218,11 @@ def download_french_stream(url, ffmpeg):
 
     try:
         import yt_dlp
-        opts = {
-            "outtmpl": "%(title)s.%(ext)s",
-            "merge_output_format": "mp4",
-            "http_headers": {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                "Referer": "https://french-stream.one/",
-            },
-            "noplaylist": True,
-            "retries": 5,
-            "fragment_retries": 5,
-        }
-        if ffmpeg:
-            opts["ffmpeg_location"] = ffmpeg
-        else:
+        opts = ytdlp_base_opts(
+            referer="https://french-stream.one/", ffmpeg=ffmpeg,
+            retries=5, fragment_retries=5,
+        )
+        if not ffmpeg:
             opts["downloader"] = "ffmpeg"
 
         print("[*] Flux extrait. Téléchargement en cours...\n")
